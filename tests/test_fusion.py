@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from mofu.fusion.planner import AllPanelFailedError, run_fusion
-from mofu.routing.resolver import Resolver
+from mofu.fusion import AllPanelFailedError, run_fusion
+from mofu.routing import Resolver
 from tests.conftest import FakeBackend
 
 MESSAGES = [{"role": "user", "content": "Write a function to dedupe a list."}]

@@ -10,17 +10,16 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from mofu import __version__
-from mofu.config.loader import (
+from mofu import __version__, exporters
+from mofu.config import (
     ConfigError,
     config_exists,
     default_config_path,
     load_config,
     write_default_config,
 )
-from mofu.exporters import generic_openai, openclaw, pi
-from mofu.registry.models import Registry, is_local_model
-from mofu.routing.resolver import (
+from mofu.registry import Registry, is_local_model
+from mofu.routing import (
     DirectPlan,
     FusionPlan,
     NoBackendAvailableError,
@@ -78,7 +77,7 @@ def serve(
     """Start the local Mofu router."""
     import uvicorn
 
-    from mofu.api.server import create_app
+    from mofu.server import create_app
 
     config = _load_or_exit()
     if host:
@@ -174,7 +173,7 @@ def doctor() -> None:
 
     # 4. trace store writable
     try:
-        from mofu.traces.store import TraceStore
+        from mofu.traces import TraceStore
 
         if TraceStore().writable():
             table.add_row("trace store", ok, "writable")
@@ -205,7 +204,7 @@ def doctor() -> None:
 def models() -> None:
     """List Mofu virtual models and their resolved backend configuration."""
     config = _load_or_exit()
-    from mofu.providers import get_default_backend
+    from mofu.backend import get_default_backend
 
     try:
         backend = get_default_backend()
@@ -246,19 +245,19 @@ app.add_typer(export_app, name="export")
 @export_app.command("generic-openai")
 def export_generic() -> None:
     """Print generic OpenAI-compatible setup values."""
-    console.print(generic_openai.render(_load_or_exit()))
+    console.print(exporters.generic_openai(_load_or_exit()))
 
 
 @export_app.command("openclaw")
 def export_openclaw() -> None:
     """Print OpenClaw provider setup."""
-    console.print(openclaw.render(_load_or_exit()))
+    console.print(exporters.openclaw(_load_or_exit()))
 
 
 @export_app.command("pi")
 def export_pi() -> None:
     """Print Pi Agent provider setup."""
-    console.print(pi.render(_load_or_exit()))
+    console.print(exporters.pi(_load_or_exit()))
 
 
 @app.command()

@@ -1,7 +1,12 @@
 from __future__ import annotations
 
-from mofu.config.loader import default_config, load_config, write_default_config
-from mofu.config.schema import FusionModelConfig, MofuConfig
+from mofu.config import (
+    FusionModelConfig,
+    MofuConfig,
+    default_config,
+    load_config,
+    write_default_config,
+)
 
 
 def test_default_config_has_expected_models():
@@ -38,7 +43,7 @@ def test_write_and_load_roundtrip(tmp_path):
 def test_missing_config_raises(tmp_path):
     import pytest
 
-    from mofu.config.loader import ConfigError
+    from mofu.config import ConfigError
 
     with pytest.raises(ConfigError):
         load_config(tmp_path / "nope.yaml")

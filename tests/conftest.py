@@ -7,8 +7,8 @@ from typing import Any, AsyncIterator
 
 import pytest
 
-from mofu.config.schema import MofuConfig
-from mofu.providers.base import CompletionResult, LLMBackend
+from mofu.config import MofuConfig
+from mofu.backend import CompletionResult, LLMBackend
 
 _JUDGE_JSON = json.dumps(
     {

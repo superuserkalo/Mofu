@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from mofu.api.server import create_app
-from mofu.traces.store import TraceStore
+from mofu.server import create_app
+from mofu.traces import TraceStore
 from tests.conftest import FakeBackend
 
 AUTH = {"Authorization": "Bearer mofu-local"}

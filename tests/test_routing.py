@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from mofu.routing.resolver import (
+from mofu.routing import (
     DirectPlan,
     FusionPlan,
     NoBackendAvailableError,

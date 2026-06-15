@@ -1,0 +1,437 @@
+"""The Fusion engine: panel -> judge -> synthesis.
+
+Read top to bottom — it follows the pipeline: the judge schema, the prompts, then
+each stage (panel, judge, synthesis), then the planner that orchestrates them.
+
+Failure ladder (graceful degradation):
+  * one panel model fails        -> continue with the others
+  * all panel models fail        -> raise AllPanelFailedError
+  * judge fails / bad JSON       -> synthesize from raw panel outputs
+  * synthesizer fails            -> return best panel answer + warning
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from dataclasses import dataclass, field
+from typing import AsyncIterator
+
+from pydantic import BaseModel, Field
+
+from mofu.backend import LLMBackend, empty_usage
+from mofu.routing import FusionPlan, HealthTracker, classify_error
+
+DEFAULT_TEMPERATURE = 0.2
+
+
+# --- Judge schema ----------------------------------------------------------
+class Position(BaseModel):
+    model: str = ""
+    claim: str = ""
+
+
+class Contradiction(BaseModel):
+    topic: str = ""
+    positions: list[Position] = Field(default_factory=list)
+
+
+class UniqueInsight(BaseModel):
+    model: str = ""
+    insight: str = ""
+
+
+class JudgeAnalysis(BaseModel):
+    consensus: list[str] = Field(default_factory=list)
+    contradictions: list[Contradiction] = Field(default_factory=list)
+    unique_insights: list[UniqueInsight] = Field(default_factory=list)
+    risks_or_blind_spots: list[str] = Field(default_factory=list)
+    recommended_answer_plan: list[str] = Field(default_factory=list)
+    confidence: str = "medium"
+
+
+_JUDGE_JSON_SCHEMA = """\
+{
+  "consensus": ["..."],
+  "contradictions": [
+    { "topic": "...", "positions": [ { "model": "...", "claim": "..." } ] }
+  ],
+  "unique_insights": [ { "model": "...", "insight": "..." } ],
+  "risks_or_blind_spots": ["..."],
+  "recommended_answer_plan": ["..."],
+  "confidence": "low | medium | high"
+}"""
+
+
+# --- Prompts ---------------------------------------------------------------
+PANEL_SYSTEM = (
+    "You are one of several expert models independently solving the same task. "
+    "Solve the user's request directly and completely on your own. Be explicit "
+    "about your assumptions, edge cases, risks, and anything you are uncertain "
+    "about. For coding tasks, give practical, working implementation details and "
+    "real code. Do not mention that you are part of a panel."
+)
+
+JUDGE_SYSTEM = (
+    "You are a meticulous technical judge. You are given a task and several "
+    "candidate answers from different AI models. Compare them carefully. "
+    "Identify points of consensus, genuine contradictions, unique insights, "
+    "blind spots, and risks. Pay special attention to subtle correctness bugs "
+    "and security issues. Do NOT write the final user-facing answer.\n\n"
+    "Respond with ONLY a single JSON object, no prose, matching this schema:\n"
+    f"{_JUDGE_JSON_SCHEMA}"
+)
+
+SYNTH_SYSTEM = (
+    "You are the final author. Using the user's original request, the candidate "
+    "answers, and the judge's analysis, write the single best final answer. "
+    "Prioritize correctness and practicality. Resolve contradictions sensibly, "
+    "incorporate the strongest unique insights, and avoid the noted blind spots "
+    "and risks. Do not mention the panel, the judge, or that multiple models "
+    "were involved unless the user explicitly asked."
+)
+
+
+def render_conversation(messages: list[dict]) -> str:
+    """Render the OpenAI messages list into plain text for judge/synth context."""
+    lines: list[str] = []
+    for msg in messages:
+        role = str(msg.get("role", "user")).upper()
+        content = msg.get("content") or ""  # None (e.g. tool-call turns) -> ""
+        if isinstance(content, list):  # multimodal content parts -> text only
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        lines.append(f"[{role}]\n{content}")
+    return "\n\n".join(lines)
+
+
+def build_panel_messages(messages: list[dict]) -> list[dict]:
+    return [{"role": "system", "content": PANEL_SYSTEM}, *messages]
+
+
+def _format_candidates(candidates: list[tuple[str, str]]) -> str:
+    return "\n\n".join(f"=== {label} ===\n{content}" for label, content in candidates)
+
+
+def build_judge_messages(task_text: str, candidates: list[tuple[str, str]]) -> list[dict]:
+    user = (
+        f"TASK:\n{task_text}\n\n"
+        f"CANDIDATE ANSWERS:\n{_format_candidates(candidates)}\n\n"
+        "Compare the candidate answers and respond with ONLY the JSON object."
+    )
+    return [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": user}]
+
+
+def build_synthesis_messages(
+    task_text: str, candidates: list[tuple[str, str]], judge_text: str | None,
+) -> list[dict]:
+    parts = ["ORIGINAL REQUEST:", task_text, "", "CANDIDATE ANSWERS:", _format_candidates(candidates)]
+    if judge_text:
+        parts += ["", "JUDGE ANALYSIS:", judge_text]
+    parts += ["", "Write the best possible final answer to the original request now."]
+    return [{"role": "system", "content": SYNTH_SYSTEM}, {"role": "user", "content": "\n".join(parts)}]
+
+
+# --- Panel stage -----------------------------------------------------------
+# Labels keep judge comparison provider-agnostic (reduces brand bias).
+_LABELS = [f"Model {chr(ord('A') + i)}" for i in range(26)]
+
+
+def label_for(index: int) -> str:
+    return _LABELS[index] if index < len(_LABELS) else f"Model {index + 1}"
+
+
+@dataclass
+class PanelOutput:
+    label: str
+    model: str
+    ok: bool
+    content: str | None
+    latency_ms: int
+    usage: dict = field(default_factory=empty_usage)
+    error: str | None = None
+    error_reason: str | None = None
+
+
+async def _run_panel_one(
+    backend: LLMBackend, index: int, model: str, messages: list[dict],
+    *, max_tokens: int, temperature: float, timeout: float,
+) -> PanelOutput:
+    label = label_for(index)
+    start = time.perf_counter()
+    try:
+        result = await asyncio.wait_for(
+            backend.complete(model, messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout),
+            timeout=timeout + 5,
+        )
+        elapsed = int((time.perf_counter() - start) * 1000)
+        content = (result.content or "").strip()
+        if not content:
+            return PanelOutput(label, model, False, None, elapsed, result.usage,
+                               error="empty response", error_reason="provider_error")
+        return PanelOutput(label, model, True, content, elapsed, result.usage)
+    except Exception as exc:  # noqa: BLE001 - one panel failing must not kill fusion
+        elapsed = int((time.perf_counter() - start) * 1000)
+        reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else classify_error(exc)
+        return PanelOutput(label, model, False, None, elapsed,
+                           error=str(exc) or type(exc).__name__, error_reason=reason)
+
+
+async def run_panel(
+    backend: LLMBackend, models: list[str], messages: list[dict],
+    *, max_tokens: int, temperature: float, timeout: float,
+) -> list[PanelOutput]:
+    """Run every panel model in parallel. Failures are captured, not raised."""
+    panel_messages = build_panel_messages(messages)
+    tasks = [
+        _run_panel_one(backend, i, model, panel_messages,
+                       max_tokens=max_tokens, temperature=temperature, timeout=timeout)
+        for i, model in enumerate(models)
+    ]
+    return list(await asyncio.gather(*tasks))
+
+
+# --- Judge stage -----------------------------------------------------------
+@dataclass
+class JudgeResult:
+    model: str | None
+    ok: bool        # call succeeded (regardless of JSON validity)
+    parsed: bool    # JSON parsed into JudgeAnalysis
+    analysis: JudgeAnalysis | None
+    raw: str | None
+    usage: dict
+    latency_ms: int
+    error: str | None = None
+
+
+def _extract_json(text: str) -> str | None:
+    """Best-effort extraction of a JSON object from model text."""
+    s = text.strip()
+    if s.startswith("```"):
+        parts = s.split("```", 2)
+        s = parts[1] if len(parts) > 1 else text
+        if s.lstrip().lower().startswith("json"):
+            s = s.lstrip()[4:]
+        s = s.strip().rstrip("`").strip()
+    start, end = s.find("{"), s.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    return s[start:end + 1]
+
+
+def parse_judge(text: str) -> JudgeAnalysis | None:
+    candidate = _extract_json(text)
+    if candidate is None:
+        return None
+    try:
+        return JudgeAnalysis.model_validate(json.loads(candidate))
+    except Exception:
+        return None
+
+
+async def run_judge(
+    backend: LLMBackend, judge_model: str, task_text: str, successes: list[PanelOutput],
+    *, max_tokens: int, timeout: float,
+) -> JudgeResult:
+    messages = build_judge_messages(task_text, [(p.label, p.content or "") for p in successes])
+    start = time.perf_counter()
+    try:
+        result = await backend.complete(judge_model, messages, max_tokens=max_tokens, temperature=0.0, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        elapsed = int((time.perf_counter() - start) * 1000)
+        return JudgeResult(judge_model, ok=False, parsed=False, analysis=None, raw=None,
+                           usage=empty_usage(), latency_ms=elapsed, error=str(exc) or type(exc).__name__)
+    elapsed = int((time.perf_counter() - start) * 1000)
+    raw = (result.content or "").strip()
+    analysis = parse_judge(raw)
+    return JudgeResult(judge_model, ok=True, parsed=analysis is not None,
+                       analysis=analysis, raw=raw, usage=result.usage, latency_ms=elapsed)
+
+
+# --- Synthesis stage -------------------------------------------------------
+@dataclass
+class SynthResult:
+    model: str
+    ok: bool
+    content: str | None
+    usage: dict
+    latency_ms: int
+    error: str | None = None
+
+
+async def run_synthesis(
+    backend: LLMBackend, synth_model: str, task_text: str,
+    successes: list[PanelOutput], judge_text: str | None,
+    *, max_tokens: int, temperature: float, timeout: float,
+) -> SynthResult:
+    messages = build_synthesis_messages(
+        task_text, [(p.label, p.content or "") for p in successes], judge_text
+    )
+    start = time.perf_counter()
+    try:
+        result = await backend.complete(synth_model, messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        elapsed = int((time.perf_counter() - start) * 1000)
+        return SynthResult(synth_model, ok=False, content=None, usage=empty_usage(),
+                           latency_ms=elapsed, error=str(exc) or type(exc).__name__)
+    elapsed = int((time.perf_counter() - start) * 1000)
+    content = (result.content or "").strip()
+    if not content:
+        return SynthResult(synth_model, ok=False, content=None, usage=result.usage,
+                           latency_ms=elapsed, error="empty response")
+    return SynthResult(synth_model, ok=True, content=content, usage=result.usage, latency_ms=elapsed)
+
+
+# --- Planner ---------------------------------------------------------------
+class AllPanelFailedError(Exception):
+    """Every panel model failed; the request cannot be completed."""
+
+
+@dataclass
+class FusionContext:
+    plan: FusionPlan
+    task_text: str
+    panel_outputs: list[PanelOutput]
+    successes: list[PanelOutput]
+    judge: JudgeResult | None
+    judge_text: str | None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FusionResult:
+    content: str
+    context: FusionContext
+    synth: SynthResult | None
+    usage: dict
+    warnings: list[str]
+    final_status: str  # "ok" | "degraded"
+
+    @property
+    def synthesizer_model(self) -> str | None:
+        return self.synth.model if self.synth else None
+
+
+def _judge_text(judge: JudgeResult | None) -> str | None:
+    if judge is None or not judge.ok:
+        return None
+    if judge.parsed and judge.analysis is not None:
+        return json.dumps(judge.analysis.model_dump(), indent=2)
+    return judge.raw
+
+
+async def prepare_fusion(
+    backend: LLMBackend, plan: FusionPlan, messages: list[dict],
+    *, temperature: float | None = None, health: HealthTracker | None = None,
+) -> FusionContext:
+    """Run panel + judge. Raises :class:`AllPanelFailedError` if no panel member
+    produced an answer."""
+    temp = DEFAULT_TEMPERATURE if temperature is None else temperature
+    task_text = render_conversation(messages)
+    warnings: list[str] = []
+
+    panel_outputs = await run_panel(
+        backend, plan.panel, messages,
+        max_tokens=plan.max_panel_tokens, temperature=temp, timeout=plan.timeout_seconds,
+    )
+    if health:
+        for p in panel_outputs:
+            (health.record_success(p.model) if p.ok
+             else health.record_failure(p.model, p.error_reason or "provider_error"))
+
+    successes = [p for p in panel_outputs if p.ok]
+    if not successes:
+        raise AllPanelFailedError(
+            "All panel models failed: " + "; ".join(f"{p.model} ({p.error})" for p in panel_outputs)
+        )
+    if len(successes) < len(panel_outputs):
+        warnings.append(
+            f"{len(panel_outputs) - len(successes)} of {len(panel_outputs)} "
+            "panel models failed; continued with the rest."
+        )
+
+    judge: JudgeResult | None = None
+    if plan.judge:
+        judge = await run_judge(
+            backend, plan.judge, task_text, successes,
+            max_tokens=min(plan.max_panel_tokens, 2048), timeout=plan.timeout_seconds,
+        )
+        if health and judge.model:
+            (health.record_success if judge.ok else health.record_failure)(judge.model)
+        if not judge.ok:
+            warnings.append("Judge call failed; synthesizing from raw panel outputs.")
+        elif not judge.parsed:
+            warnings.append("Judge output was not valid JSON; used raw judge text.")
+
+    return FusionContext(
+        plan=plan, task_text=task_text, panel_outputs=panel_outputs,
+        successes=successes, judge=judge, judge_text=_judge_text(judge), warnings=warnings,
+    )
+
+
+async def run_fusion(
+    backend: LLMBackend, plan: FusionPlan, messages: list[dict],
+    *, temperature: float | None = None, health: HealthTracker | None = None,
+) -> FusionResult:
+    ctx = await prepare_fusion(backend, plan, messages, temperature=temperature, health=health)
+    temp = DEFAULT_TEMPERATURE if temperature is None else temperature
+
+    synth = await run_synthesis(
+        backend, plan.synthesizer or ctx.successes[0].model, ctx.task_text,
+        ctx.successes, ctx.judge_text,
+        max_tokens=plan.max_final_tokens, temperature=temp, timeout=plan.timeout_seconds,
+    )
+    if health:
+        (health.record_success if synth.ok else health.record_failure)(synth.model)
+
+    warnings = list(ctx.warnings)
+    if synth.ok and synth.content:
+        return FusionResult(content=synth.content, context=ctx, synth=synth,
+                            usage=synth.usage, warnings=warnings, final_status="ok")
+
+    # Synthesizer failed -> return the best available panel answer.
+    warnings.append(f"Synthesizer failed ({synth.error}); returned best panel answer.")
+    best = ctx.successes[0]
+    return FusionResult(content=best.content or "", context=ctx, synth=synth,
+                        usage=best.usage or empty_usage(), warnings=warnings, final_status="degraded")
+
+
+async def stream_synthesis(
+    backend: LLMBackend, plan: FusionPlan, ctx: FusionContext,
+    *, temperature: float | None = None, health: HealthTracker | None = None,
+) -> AsyncIterator[str]:
+    """Stream synthesis tokens for an already-prepared context. Callers should run
+    :func:`prepare_fusion` first so an all-panel failure surfaces as a normal error
+    *before* any streaming response is committed."""
+    temp = DEFAULT_TEMPERATURE if temperature is None else temperature
+    synth_messages = build_synthesis_messages(
+        ctx.task_text, [(p.label, p.content or "") for p in ctx.successes], ctx.judge_text
+    )
+    synth_model = plan.synthesizer or ctx.successes[0].model
+    emitted = False
+    try:
+        async for delta in backend.stream(
+            synth_model, synth_messages,
+            max_tokens=plan.max_final_tokens, temperature=temp, timeout=plan.timeout_seconds,
+        ):
+            emitted = True
+            yield delta
+        if health:
+            health.record_success(synth_model)
+    except Exception:  # noqa: BLE001 - degrade to best panel answer
+        if health:
+            health.record_failure(synth_model)
+        if not emitted:
+            yield ctx.successes[0].content or ""
+
+
+async def stream_fusion(
+    backend: LLMBackend, plan: FusionPlan, messages: list[dict],
+    *, temperature: float | None = None, health: HealthTracker | None = None,
+) -> AsyncIterator[str]:
+    """Run panel + judge non-streaming, then stream synthesis. Prefer
+    ``prepare_fusion`` + ``stream_synthesis`` when the all-panel failure must land
+    before a streaming HTTP response is committed."""
+    ctx = await prepare_fusion(backend, plan, messages, temperature=temperature, health=health)
+    async for delta in stream_synthesis(backend, plan, ctx, temperature=temperature, health=health):
+        yield delta

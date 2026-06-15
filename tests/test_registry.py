@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from mofu.config.schema import ChannelConfig
-from mofu.registry.channels import select_channel_candidates
-from mofu.registry.models import Registry, is_local_model, provider_of
+from mofu.config import ChannelConfig
+from mofu.registry import Registry, is_local_model, provider_of, select_channel_candidates
 
 
 def test_alias_resolution_and_passthrough():
@@ -25,12 +24,18 @@ def test_provider_and_local_detection():
     assert not is_local_model("openai/gpt-5.1")
 
 
-def test_get_endpoint_metadata():
+def test_estimate_cost_uses_alias_pricing():
     reg = Registry()
-    ep = reg.get_endpoint("openai/gpt-latest")
-    assert ep.provider == "openai"
-    assert ep.limits["context_tokens"] > 0
-    assert "streaming" in ep.capabilities
+    # 1M prompt + 1M completion of gpt-latest -> gpt-5.5 priced (1.25, 10)
+    cost = reg.estimate_cost(
+        "openai/gpt-latest",
+        {"prompt_tokens": 1_000_000, "completion_tokens": 1_000_000},
+    )
+    assert cost == round(1.25 + 10, 6)
+
+
+def test_estimate_cost_unknown_model_is_zero():
+    assert Registry().estimate_cost("acme/unknown", {"prompt_tokens": 999}) == 0.0
 
 
 def test_channel_selection_filters_unavailable_and_cooled():
