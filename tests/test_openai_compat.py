@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from mofu.api.server import create_app
+from mofu.traces.store import TraceStore
+from tests.conftest import FakeBackend
+
+AUTH = {"Authorization": "Bearer mofu-local"}
+
+
+def make_client(test_config, backend=None, trace_store=False) -> TestClient:
+    app = create_app(test_config, backend=backend or FakeBackend(), trace_store=trace_store)
+    return TestClient(app)
+
+
+def test_health(test_config):
+    client = make_client(test_config)
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert "mofu/fusion" in body["models"]
+
+
+def test_models_requires_auth(test_config):
+    client = make_client(test_config)
+    assert client.get("/v1/models").status_code == 401
+    resp = client.get("/v1/models", headers=AUTH)
+    assert resp.status_code == 200
+    ids = [m["id"] for m in resp.json()["data"]]
+    assert "mofu/fast" in ids and "mofu/fusion" in ids
+
+
+def test_bad_api_key_rejected(test_config):
+    client = make_client(test_config)
+    resp = client.get("/v1/models", headers={"Authorization": "Bearer wrong"})
+    assert resp.status_code == 401
+
+
+def test_direct_chat_completion(test_config):
+    client = make_client(test_config)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fast", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["object"] == "chat.completion"
+    assert body["model"] == "mofu/fast"
+    assert body["choices"][0]["message"]["content"].startswith("DIRECT")
+
+
+def test_fusion_chat_completion(test_config):
+    client = make_client(test_config)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": [{"role": "user", "content": "dedupe a list"}]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["choices"][0]["message"]["content"].startswith("FINAL")
+    assert body["mofu"]["mode"] == "fusion"
+    assert len(body["mofu"]["panel_models"]) == 3
+
+
+def test_fusion_endpoint(test_config):
+    client = make_client(test_config)
+    resp = client.post(
+        "/v1/fusion",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": [{"role": "user", "content": "x"}]},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"].startswith("FINAL")
+
+
+def test_fusion_endpoint_rejects_direct_model(test_config):
+    client = make_client(test_config)
+    resp = client.post(
+        "/v1/fusion",
+        headers=AUTH,
+        json={"model": "mofu/fast", "messages": [{"role": "user", "content": "x"}]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "not_a_fusion_model"
+
+
+def test_streaming_direct(test_config):
+    client = make_client(test_config)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fast", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    assert "chat.completion.chunk" in resp.text
+    assert "[DONE]" in resp.text
+
+
+def test_streaming_fusion(test_config):
+    client = make_client(test_config)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": [{"role": "user", "content": "x"}], "stream": True},
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    assert "FINAL" in resp.text
+    assert "[DONE]" in resp.text
+
+
+def test_streaming_fusion_all_panel_fail_is_clean_error(test_config):
+    # All panel models fail -> the error must land as a 502 JSON, NOT a broken
+    # 200 SSE stream (prepare_fusion runs before the streaming response starts).
+    client = make_client(test_config, backend=FakeBackend(fail_stage="panel"))
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": [{"role": "user", "content": "x"}], "stream": True},
+    )
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "all_panel_failed"
+
+
+def test_trace_written(test_config, tmp_path):
+    store = TraceStore(tmp_path / "traces.sqlite")
+    client = make_client(test_config, trace_store=store)
+    client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": [{"role": "user", "content": "x"}]},
+    )
+    traces = store.recent()
+    assert len(traces) == 1
+    assert traces[0]["mode"] == "fusion"
+    assert traces[0]["virtual_model"] == "mofu/fusion"
