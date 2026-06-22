@@ -28,6 +28,8 @@ def _stage(messages: list[dict]) -> str:
         system = str(messages[0].get("content", ""))
     if "final author" in system:
         return "synth"
+    if "best next action" in system:
+        return "action_judge"
     if "technical judge" in system:
         return "judge"
     if "panel" in system:
@@ -45,15 +47,24 @@ class FakeBackend(LLMBackend):
         unavailable: set[str] | None = None,
         judge_valid_json: bool = True,
         fail_stage: str | None = None,
+        panel_tool_calls: dict[str, list[dict]] | None = None,
+        judge_pick_label: str | None = None,
     ) -> None:
         self.fail_models = fail_models or set()
         self.unavailable = unavailable or set()
         self.judge_valid_json = judge_valid_json
         self.fail_stage = fail_stage
+        # model id -> tool_calls the panel member should return (action turn).
+        self.panel_tool_calls = panel_tool_calls or {}
+        # When set, an action-judge returns this label as the winning option.
+        self.judge_pick_label = judge_pick_label
         self.calls: list[tuple[str, str]] = []  # (stage, model)
+        self.seen_kwargs: list[dict] = []  # kwargs of every complete() call
 
     def _content(self, model: str, messages: list[dict]) -> str:
         stage = _stage(messages)
+        if stage == "action_judge":
+            return json.dumps({"choice": self.judge_pick_label or "A"})
         if stage == "judge":
             return _JUDGE_JSON if self.judge_valid_json else "not json at all, sorry"
         if stage == "synth":
@@ -67,8 +78,15 @@ class FakeBackend(LLMBackend):
     ) -> CompletionResult:
         stage = _stage(messages)
         self.calls.append((stage, model))
+        self.seen_kwargs.append(kwargs)
         if model in self.fail_models or stage == self.fail_stage:
             raise RuntimeError(f"simulated failure for {model} ({stage})")
+        if stage == "panel" and model in self.panel_tool_calls:
+            return CompletionResult(
+                content="", model=model, finish_reason="tool_calls",
+                tool_calls=self.panel_tool_calls[model],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
         return CompletionResult(
             content=self._content(model, messages),
             model=model,

@@ -52,6 +52,35 @@ def test_direct_chat_completion(test_config):
     assert body["choices"][0]["message"]["content"].startswith("DIRECT")
 
 
+READ_CALL = [{
+    "id": "call_1", "type": "function",
+    "function": {"name": "read_file", "arguments": '{"path": "main.py"}'},
+}]
+
+
+def test_direct_chat_completion_passes_tool_calls(test_config):
+    backend = FakeBackend()
+
+    async def complete(model, messages, **kwargs):
+        from mofu.backend import CompletionResult
+        return CompletionResult(content="", model=model, finish_reason="tool_calls",
+                                tool_calls=READ_CALL)
+
+    backend.complete = complete  # type: ignore[method-assign]
+    client = make_client(test_config, backend=backend)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fast", "messages": [{"role": "user", "content": "read main.py"}],
+              "tools": [{"type": "function", "function": {"name": "read_file"}}]},
+    )
+    assert resp.status_code == 200
+    msg = resp.json()["choices"][0]["message"]
+    assert msg["content"] is None
+    assert msg["tool_calls"] == READ_CALL
+    assert resp.json()["choices"][0]["finish_reason"] == "tool_calls"
+
+
 def test_fusion_chat_completion(test_config):
     client = make_client(test_config)
     resp = client.post(

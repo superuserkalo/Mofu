@@ -16,6 +16,8 @@ from typing import Annotated, Literal, Union
 import yaml
 from pydantic import BaseModel, Field
 
+from mofu.env import load_env
+
 
 # --- Schema ----------------------------------------------------------------
 class ServerConfig(BaseModel):
@@ -110,6 +112,7 @@ DEFAULT_CONFIG_YAML = """\
 # Edit freely. Channel candidates can be ANY model string LiteLLM understands:
 #   native:     anthropic/claude-sonnet-4-6, openai/gpt-5.5, gemini/gemini-3.5-flash
 #   openrouter: openrouter/deepseek/deepseek-v4-flash, openrouter/z-ai/glm-5
+#   opencode:   opencode/deepseek-v4-pro (set OPENCODE_API_KEY)
 #   local:      ollama/qwen3-coder, ollama/deepseek-coder
 # Mofu aliases (e.g. openai/gpt-latest) resolve to concrete ids via the registry;
 # override them under `registry.aliases` below or just use concrete ids directly.
@@ -127,6 +130,8 @@ privacy:
 providers:
   litellm:
     enabled: true
+
+# Provider keys can live in a local .env file, ~/.mofu/.env, or your shell env.
 
 # --- Channels: curated, ordered candidate lists per role -------------------
 # Mofu picks the first candidate whose provider key is set (and not in cooldown).
@@ -259,7 +264,9 @@ fallbacks:
 #   aliases:
 #     openai/gpt-latest: openai/gpt-5.5
 #     anthropic/claude-opus-latest: anthropic/claude-opus-4-8
-#     deepseek/latest: deepseek/deepseek-v4-flash
+#     deepseek/latest: opencode/deepseek-v4-pro
+#     kimi/latest: opencode/kimi-k2.7-code
+#     minimax/latest: opencode/minimax-m3
 """
 
 
@@ -270,6 +277,7 @@ class ConfigError(Exception):
 
 def default_config_path() -> Path:
     """Return the config path, honoring ``MOFU_CONFIG`` if set."""
+    load_env()
     override = os.environ.get("MOFU_CONFIG")
     if override:
         return Path(override).expanduser()

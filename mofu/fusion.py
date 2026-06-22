@@ -16,7 +16,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass, field
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from pydantic import BaseModel, Field
 
@@ -151,21 +151,27 @@ class PanelOutput:
     usage: dict = field(default_factory=empty_usage)
     error: str | None = None
     error_reason: str | None = None
+    tool_calls: list[dict] | None = None
 
 
 async def _run_panel_one(
     backend: LLMBackend, index: int, model: str, messages: list[dict],
-    *, max_tokens: int, temperature: float, timeout: float,
+    *, max_tokens: int, temperature: float, timeout: float, extra: dict | None = None,
 ) -> PanelOutput:
     label = label_for(index)
     start = time.perf_counter()
     try:
         result = await asyncio.wait_for(
-            backend.complete(model, messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout),
+            backend.complete(model, messages, max_tokens=max_tokens, temperature=temperature,
+                             timeout=timeout, **(extra or {})),
             timeout=timeout + 5,
         )
         elapsed = int((time.perf_counter() - start) * 1000)
         content = (result.content or "").strip()
+        # A proposed tool call is a valid panel answer even with empty content.
+        if result.tool_calls:
+            return PanelOutput(label, model, True, content or None, elapsed, result.usage,
+                               tool_calls=result.tool_calls)
         if not content:
             return PanelOutput(label, model, False, None, elapsed, result.usage,
                                error="empty response", error_reason="provider_error")
@@ -180,15 +186,158 @@ async def _run_panel_one(
 async def run_panel(
     backend: LLMBackend, models: list[str], messages: list[dict],
     *, max_tokens: int, temperature: float, timeout: float,
+    tools: list[dict] | None = None, tool_choice: Any | None = None,
 ) -> list[PanelOutput]:
-    """Run every panel model in parallel. Failures are captured, not raised."""
+    """Run every panel model in parallel. Failures are captured, not raised.
+
+    When the client supplied ``tools``, they are forwarded to each panel member so
+    members can propose a tool call (an *action turn*)."""
     panel_messages = build_panel_messages(messages)
+    extra: dict[str, Any] = {}
+    if tools is not None:
+        extra["tools"] = tools
+    if tool_choice is not None:
+        extra["tool_choice"] = tool_choice
     tasks = [
         _run_panel_one(backend, i, model, panel_messages,
-                       max_tokens=max_tokens, temperature=temperature, timeout=timeout)
+                       max_tokens=max_tokens, temperature=temperature, timeout=timeout, extra=extra)
         for i, model in enumerate(models)
     ]
     return list(await asyncio.gather(*tasks))
+
+
+# --- Action selection (tool turns) -----------------------------------------
+def _canonical_call(call: dict) -> tuple[str, str]:
+    fn = call.get("function") or {}
+    name = fn.get("name") or ""
+    raw_args = fn.get("arguments") or ""
+    try:
+        parsed = json.loads(raw_args) if raw_args else {}
+        args_key = json.dumps(parsed, sort_keys=True)
+    except (json.JSONDecodeError, TypeError):
+        args_key = raw_args.strip()
+    return (name, args_key)
+
+
+def canonical_key(tool_calls: list[dict] | None) -> str:
+    """A stable key for a proposed action: tool name(s) + argument values,
+    insensitive to JSON key ordering/whitespace. Equal keys = identical action."""
+    return json.dumps([_canonical_call(c) for c in (tool_calls or [])])
+
+
+def find_consensus(proposers: list[PanelOutput]) -> PanelOutput | None:
+    """Return the highest-priority proposer whose action a strict majority of
+    proposers share, or ``None`` if no action exceeds half the proposers.
+
+    Panel order encodes priority, so the first member of the winning group wins.
+    A single proposer trivially has consensus (the single-driver case)."""
+    if not proposers:
+        return None
+    groups: dict[str, list[PanelOutput]] = {}
+    for p in proposers:
+        groups.setdefault(canonical_key(p.tool_calls), []).append(p)
+    best = max(groups.values(), key=len)
+    if len(best) * 2 > len(proposers):
+        return best[0]
+    return None
+
+
+_OPTION_LABELS = [chr(ord("A") + i) for i in range(26)]
+
+ACTION_JUDGE_SYSTEM = (
+    "You are selecting the single best next action for a coding agent. You are "
+    "given the task and several candidate tool calls, each proposed by a different "
+    "model. Pick the one most likely to be correct, safe, and helpful right now. "
+    'Respond with ONLY a JSON object: {"choice": "A"} where A is the option label.'
+)
+
+
+def render_tool_calls(tool_calls: list[dict] | None) -> str:
+    lines = []
+    for c in tool_calls or []:
+        fn = c.get("function") or {}
+        lines.append(f"{fn.get('name', '')}({fn.get('arguments', '')})")
+    return "\n".join(lines)
+
+
+def build_action_judge_messages(task_text: str, rendered: list[str]) -> list[dict]:
+    options = "\n\n".join(
+        f"=== Option {_OPTION_LABELS[i]} ===\n{text}" for i, text in enumerate(rendered)
+    )
+    user = (
+        f"TASK:\n{task_text}\n\n"
+        f"CANDIDATE ACTIONS:\n{options}\n\n"
+        "Return ONLY the JSON object naming the best option."
+    )
+    return [{"role": "system", "content": ACTION_JUDGE_SYSTEM}, {"role": "user", "content": user}]
+
+
+def parse_action_choice(text: str, n: int) -> int | None:
+    """Parse the judge's option label into a 0-based index, or ``None``."""
+    candidate = ""
+    extracted = _extract_json(text)
+    if extracted:
+        try:
+            candidate = str(json.loads(extracted).get("choice", "")).strip().upper()
+        except Exception:
+            candidate = ""
+    candidate = candidate.replace("OPTION", "").strip()
+    for i in range(min(n, len(_OPTION_LABELS))):
+        if candidate == _OPTION_LABELS[i]:
+            return i
+    up = text.upper()  # fallback: scan raw text for "OPTION X"
+    for i in range(min(n, len(_OPTION_LABELS))):
+        if f"OPTION {_OPTION_LABELS[i]}" in up:
+            return i
+    return None
+
+
+@dataclass
+class ActionResult:
+    tool_calls: list[dict]
+    model: str
+    method: str  # "consensus" | "judge" | "fallback"
+    judge: "JudgeResult | None" = None
+
+
+async def select_action(
+    backend: LLMBackend, judge_model: str | None, task_text: str,
+    proposers: list[PanelOutput], *, max_tokens: int, timeout: float,
+) -> ActionResult:
+    """Pick one proposed action verbatim. Consensus short-circuits the judge; a
+    divergent turn asks the judge; a missing/failed judge falls back to the
+    highest-priority proposer. ``proposers`` are successful panel members that
+    returned tool calls, in priority order."""
+    winner = find_consensus(proposers)
+    if winner is not None:
+        return ActionResult(winner.tool_calls or [], winner.model, "consensus")
+
+    top = proposers[0]
+    if not judge_model:
+        return ActionResult(top.tool_calls or [], top.model, "fallback")
+
+    rendered = [render_tool_calls(p.tool_calls) for p in proposers]
+    messages = build_action_judge_messages(task_text, rendered)
+    start = time.perf_counter()
+    try:
+        result = await backend.complete(
+            judge_model, messages, max_tokens=max_tokens, temperature=0.0, timeout=timeout
+        )
+    except Exception as exc:  # noqa: BLE001 - judge failing must not kill the turn
+        elapsed = int((time.perf_counter() - start) * 1000)
+        judge = JudgeResult(judge_model, ok=False, parsed=False, analysis=None, raw=None,
+                            usage=empty_usage(), latency_ms=elapsed,
+                            error=str(exc) or type(exc).__name__)
+        return ActionResult(top.tool_calls or [], top.model, "fallback", judge=judge)
+    elapsed = int((time.perf_counter() - start) * 1000)
+    raw = (result.content or "").strip()
+    idx = parse_action_choice(raw, len(proposers))
+    judge = JudgeResult(judge_model, ok=True, parsed=idx is not None, analysis=None,
+                        raw=raw, usage=result.usage, latency_ms=elapsed)
+    if idx is None:
+        return ActionResult(top.tool_calls or [], top.model, "fallback", judge=judge)
+    picked = proposers[idx]
+    return ActionResult(picked.tool_calls or [], picked.model, "judge", judge=judge)
 
 
 # --- Judge stage -----------------------------------------------------------
@@ -296,6 +445,7 @@ class FusionContext:
     judge: JudgeResult | None
     judge_text: str | None
     warnings: list[str] = field(default_factory=list)
+    action: ActionResult | None = None  # set on tool/action turns
 
 
 @dataclass
@@ -306,9 +456,12 @@ class FusionResult:
     usage: dict
     warnings: list[str]
     final_status: str  # "ok" | "degraded"
+    tool_calls: list[dict] | None = None
 
     @property
     def synthesizer_model(self) -> str | None:
+        if self.context.action is not None:
+            return self.context.action.model
         return self.synth.model if self.synth else None
 
 
@@ -323,9 +476,11 @@ def _judge_text(judge: JudgeResult | None) -> str | None:
 async def prepare_fusion(
     backend: LLMBackend, plan: FusionPlan, messages: list[dict],
     *, temperature: float | None = None, health: HealthTracker | None = None,
+    tools: list[dict] | None = None, tool_choice: Any | None = None,
 ) -> FusionContext:
-    """Run panel + judge. Raises :class:`AllPanelFailedError` if no panel member
-    produced an answer."""
+    """Run the panel, then either select an action (tool turn) or run the judge
+    (answer turn). Raises :class:`AllPanelFailedError` if no panel member produced
+    an answer."""
     temp = DEFAULT_TEMPERATURE if temperature is None else temperature
     task_text = render_conversation(messages)
     warnings: list[str] = []
@@ -333,6 +488,7 @@ async def prepare_fusion(
     panel_outputs = await run_panel(
         backend, plan.panel, messages,
         max_tokens=plan.max_panel_tokens, temperature=temp, timeout=plan.timeout_seconds,
+        tools=tools, tool_choice=tool_choice,
     )
     if health:
         for p in panel_outputs:
@@ -348,6 +504,22 @@ async def prepare_fusion(
         warnings.append(
             f"{len(panel_outputs) - len(successes)} of {len(panel_outputs)} "
             "panel models failed; continued with the rest."
+        )
+
+    # Action turn: at least one member proposed a tool call -> select one verbatim.
+    proposers = [p for p in successes if p.tool_calls]
+    if proposers:
+        action = await select_action(
+            backend, plan.judge, task_text, proposers,
+            max_tokens=min(plan.max_panel_tokens, 2048), timeout=plan.timeout_seconds,
+        )
+        if health and action.judge and action.judge.model:
+            (health.record_success if action.judge.ok else health.record_failure)(action.judge.model)
+        if action.method == "fallback" and plan.judge:
+            warnings.append("Action judge failed; used the best panel proposal.")
+        return FusionContext(
+            plan=plan, task_text=task_text, panel_outputs=panel_outputs,
+            successes=successes, judge=None, judge_text=None, warnings=warnings, action=action,
         )
 
     judge: JudgeResult | None = None
@@ -372,9 +544,22 @@ async def prepare_fusion(
 async def run_fusion(
     backend: LLMBackend, plan: FusionPlan, messages: list[dict],
     *, temperature: float | None = None, health: HealthTracker | None = None,
+    tools: list[dict] | None = None, tool_choice: Any | None = None,
 ) -> FusionResult:
-    ctx = await prepare_fusion(backend, plan, messages, temperature=temperature, health=health)
+    ctx = await prepare_fusion(
+        backend, plan, messages, temperature=temperature, health=health,
+        tools=tools, tool_choice=tool_choice,
+    )
     temp = DEFAULT_TEMPERATURE if temperature is None else temperature
+
+    # Action turn: return the selected tool call verbatim, no synthesis.
+    if ctx.action is not None:
+        degraded = bool(plan.judge) and ctx.action.method == "fallback"
+        return FusionResult(
+            content="", context=ctx, synth=None, usage=empty_usage(),
+            warnings=list(ctx.warnings), final_status="degraded" if degraded else "ok",
+            tool_calls=ctx.action.tool_calls,
+        )
 
     synth = await run_synthesis(
         backend, plan.synthesizer or ctx.successes[0].model, ctx.task_text,

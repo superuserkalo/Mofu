@@ -17,6 +17,10 @@ Behind that one model name, Mofu runs **Fusion**: several models solve your task
 independently, a judge compares them, and a synthesizer writes the best final
 answer — all through one stable OpenAI-compatible API.
 
+The next step is **Fusion Graph**: user-defined model collaboration graphs with
+panels, judges, synthesizers, groups, cascades, debates, and meta-judges. See
+[`docs/fusion-graph.md`](docs/fusion-graph.md).
+
 ```txt
 Coding agent / client
   -> Mofu OpenAI-compatible API
@@ -33,9 +37,7 @@ Mofu uses [`uv`](https://docs.astral.sh/uv/). Python 3.11+ (pinned to 3.12).
 ```bash
 uv sync                      # create the venv and install deps
 uv run mofu init             # write ~/.mofu/config.yaml
-# set provider API keys for whatever you want to use, e.g.:
-#   export ANTHROPIC_API_KEY=...   OPENAI_API_KEY=...   GEMINI_API_KEY=...
-#   export OPENROUTER_API_KEY=...  DEEPSEEK_API_KEY=...  (any LiteLLM provider)
+# add provider API keys to .env, or export them in your shell
 uv run mofu doctor           # check config, keys, trace store, port
 uv run mofu serve            # start http://127.0.0.1:8787
 ```
@@ -81,6 +83,9 @@ GET  /mofu/registry           # alias map + resolved channels
 
 You can also request **any** LiteLLM model id directly (e.g.
 `anthropic/claude-sonnet-4-5`) and Mofu acts as a thin proxy.
+For OpenCode Go models, use `opencode/<model-id>` plus `OPENCODE_API_KEY`.
+Mofu routes OpenAI-compatible Go models through `https://opencode.ai/zen/go/v1`
+and Anthropic-style Go models like MiniMax M3 through `/messages`.
 
 ## Config
 
@@ -90,6 +95,20 @@ is present. Drop in **any** model string: native (`deepseek/deepseek-chat`),
 OpenRouter (`openrouter/z-ai/glm-4.6`), or local (`ollama/qwen2.5-coder`). Mofu
 aliases like `openai/gpt-latest` resolve to concrete ids via the living registry
 and can be overridden under `registry.aliases`.
+
+Mofu auto-loads `.env` from your current project tree and `~/.mofu/.env` before
+resolving config or provider keys. Real shell environment variables win over
+`.env` values. The local `.env` file is gitignored.
+
+Example OpenCode Go override for the Chinese coder channel:
+
+```yaml
+registry:
+  aliases:
+    deepseek/latest: opencode/deepseek-v4-pro
+    kimi/latest: opencode/kimi-k2.7-code
+    minimax/latest: opencode/minimax-m3
+```
 
 See [`examples/config.yaml`](examples/config.yaml).
 

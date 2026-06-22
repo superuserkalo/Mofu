@@ -89,8 +89,16 @@ def new_completion_id() -> str:
 def build_chat_completion(
     model: str, content: str, usage: dict[str, int], *,
     completion_id: str | None = None, finish_reason: str = "stop",
-    mofu_meta: dict[str, Any] | None = None,
+    tool_calls: list[dict] | None = None, mofu_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant"}
+    if tool_calls:
+        # OpenAI tool-call shape: content is null, calls carried in tool_calls.
+        message["content"] = None
+        message["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
+    else:
+        message["content"] = content
     body: dict[str, Any] = {
         "id": completion_id or new_completion_id(),
         "object": "chat.completion",
@@ -98,7 +106,7 @@ def build_chat_completion(
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": content},
+            "message": message,
             "finish_reason": finish_reason,
         }],
         "usage": {
@@ -145,6 +153,18 @@ async def stream_completion(
     finally:
         yield _sse(_build_chunk(cid, model, delta={}, finish_reason="stop"))
         yield _sse("[DONE]")
+
+
+async def stream_tool_calls(
+    model: str, tool_calls: list[dict], *, completion_id: str | None = None,
+) -> AsyncIterator[str]:
+    """Emit a selected tool call as SSE chunks (one buffered tool-call delta, then
+    a tool_calls finish). Streaming per-token tool-call deltas is out of scope."""
+    cid = completion_id or new_completion_id()
+    indexed = [{**tc, "index": i} for i, tc in enumerate(tool_calls)]
+    yield _sse(_build_chunk(cid, model, delta={"role": "assistant", "tool_calls": indexed}))
+    yield _sse(_build_chunk(cid, model, delta={}, finish_reason="tool_calls"))
+    yield _sse("[DONE]")
 
 
 # --- Errors ----------------------------------------------------------------
@@ -260,6 +280,11 @@ def _fusion_trace(state: AppState, result: FusionResult, latency_ms: int) -> Tra
         per_model.append({"role": "judge", "model": ctx.judge.model, "ok": ctx.judge.ok,
                           "latency_ms": ctx.judge.latency_ms, "parsed": ctx.judge.parsed})
         cost += state.cost(ctx.judge.model or "", ctx.judge.usage)
+    if ctx.action and ctx.action.judge:
+        aj = ctx.action.judge
+        per_model.append({"role": "action_judge", "model": aj.model, "ok": aj.ok,
+                          "latency_ms": aj.latency_ms, "parsed": aj.parsed})
+        cost += state.cost(aj.model or "", aj.usage)
     if result.synth:
         per_model.append({"role": "synthesizer", "model": result.synth.model,
                           "ok": result.synth.ok, "latency_ms": result.synth.latency_ms})
@@ -286,12 +311,16 @@ def _save_trace(state: AppState, trace: Trace) -> None:
 
 def _fusion_meta(result: FusionResult) -> dict[str, Any]:
     ctx = result.context
+    action = ctx.action
     return {
         "mode": "fusion", "virtual_model": ctx.plan.virtual_model,
+        "turn": "action" if action else "answer",
         "panel_models": [p.model for p in ctx.panel_outputs],
         "panel_ok": [p.model for p in ctx.successes],
-        "judge_model": ctx.judge.model if ctx.judge else None,
+        "judge_model": (action.judge.model if action and action.judge else None)
+                       if action else (ctx.judge.model if ctx.judge else None),
         "synthesizer_model": result.synthesizer_model,
+        "action_method": action.method if action else None,
         "final_status": result.final_status, "warnings": result.warnings,
     }
 
@@ -345,7 +374,8 @@ def create_app(
         plan = state.resolver.resolve(req.model)
         if isinstance(plan, FusionPlan):
             return await _handle_fusion(state, plan, req.messages,
-                                        temperature=req.temperature, stream=req.stream, include_meta=True)
+                                        temperature=req.temperature, stream=req.stream, include_meta=True,
+                                        tools=req.tools, tool_choice=req.tool_choice)
         return await _handle_direct(state, plan, req)
 
     @app.post("/v1/fusion", dependencies=[Depends(_require_auth)])
@@ -389,17 +419,31 @@ async def _handle_direct(state: AppState, plan: DirectPlan, req: ChatCompletionR
     trace = _direct_trace(plan, attempts, int((perf_counter() - start) * 1000))
     trace.approx_cost = state.cost(result.model, result.usage)
     _save_trace(state, trace)
-    return build_chat_completion(plan.virtual_model, result.content, result.usage, finish_reason=result.finish_reason)
+    return build_chat_completion(
+        plan.virtual_model, result.content, result.usage,
+        finish_reason=result.finish_reason, tool_calls=result.tool_calls,
+    )
 
 
 async def _handle_fusion(
     state: AppState, plan: FusionPlan, messages: list[dict],
     *, temperature: float | None, stream: bool, include_meta: bool,
+    tools: list[dict] | None = None, tool_choice: Any | None = None,
 ):
     if stream:
-        # Run panel + judge eagerly so an all-panel failure surfaces as a normal
-        # error response *before* the streaming body is committed.
-        ctx = await prepare_fusion(state.backend, plan, messages, temperature=temperature, health=state.health)
+        # Run panel + (judge | action selection) eagerly so an all-panel failure
+        # surfaces as a normal error response *before* the streaming body is
+        # committed.
+        ctx = await prepare_fusion(
+            state.backend, plan, messages, temperature=temperature, health=state.health,
+            tools=tools, tool_choice=tool_choice,
+        )
+        if ctx.action is not None:
+            # Action turn: emit the selected tool call as one buffered chunk.
+            return StreamingResponse(
+                stream_tool_calls(plan.virtual_model, ctx.action.tool_calls),
+                media_type="text/event-stream",
+            )
         return StreamingResponse(
             stream_completion(
                 plan.virtual_model,
@@ -409,10 +453,14 @@ async def _handle_fusion(
         )
 
     start = perf_counter()
-    result = await run_fusion(state.backend, plan, messages, temperature=temperature, health=state.health)
+    result = await run_fusion(
+        state.backend, plan, messages, temperature=temperature, health=state.health,
+        tools=tools, tool_choice=tool_choice,
+    )
     trace = _fusion_trace(state, result, int((perf_counter() - start) * 1000))
     _save_trace(state, trace)
     return build_chat_completion(
         plan.virtual_model, result.content, result.usage,
-        completion_id=new_completion_id(), mofu_meta=_fusion_meta(result) if include_meta else None,
+        completion_id=new_completion_id(), tool_calls=result.tool_calls,
+        mofu_meta=_fusion_meta(result) if include_meta else None,
     )

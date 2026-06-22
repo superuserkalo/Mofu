@@ -150,6 +150,9 @@ def doctor() -> None:
     if config and litellm_ok:
         import litellm
 
+        from mofu.backend import OPENCODE_PREFIX, get_default_backend
+
+        backend = get_default_backend()
         registry = Registry(config.registry.aliases)
         concretes: set[str] = set()
         for ch in config.channels.values():
@@ -160,8 +163,12 @@ def doctor() -> None:
             if is_local_model(model):
                 continue
             try:
-                info = litellm.validate_environment(model=model)
-                (present if info.get("keys_in_environment") else missing).append(model)
+                if model.startswith(OPENCODE_PREFIX):
+                    ready = backend.keys_present(model)
+                else:
+                    info = litellm.validate_environment(model=model)
+                    ready = bool(info.get("keys_in_environment"))
+                (present if ready else missing).append(model)
             except Exception:
                 pass
         if present:

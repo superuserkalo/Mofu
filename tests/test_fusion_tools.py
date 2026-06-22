@@ -1,0 +1,234 @@
+"""Fusion over tools: panels receive client tools, propose tool calls, and an
+action turn selects one verbatim instead of synthesizing prose."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from mofu.fusion import (
+    PanelOutput,
+    canonical_key,
+    find_consensus,
+    run_fusion,
+    run_panel,
+    select_action,
+)
+from mofu.routing import Resolver
+from mofu.server import create_app
+from tests.conftest import FakeBackend
+
+MESSAGES = [{"role": "user", "content": "read main.py then fix the bug"}]
+TOOLS = [{"type": "function", "function": {"name": "read_file"}}]
+
+READ_MAIN = [{
+    "id": "call_a", "type": "function",
+    "function": {"name": "read_file", "arguments": '{"path": "main.py"}'},
+}]
+
+
+async def test_panel_member_returning_tool_calls_is_success():
+    backend = FakeBackend(panel_tool_calls={"test/alpha": READ_MAIN})
+    outputs = await run_panel(
+        backend, ["test/alpha"], MESSAGES,
+        max_tokens=128, temperature=0.2, timeout=30,
+    )
+    out = outputs[0]
+    assert out.ok is True
+    assert out.tool_calls == READ_MAIN
+
+
+async def test_run_panel_forwards_client_tools():
+    backend = FakeBackend()
+    await run_panel(
+        backend, ["test/alpha"], MESSAGES,
+        max_tokens=128, temperature=0.2, timeout=30, tools=TOOLS,
+    )
+    assert backend.seen_kwargs
+    assert backend.seen_kwargs[0].get("tools") == TOOLS
+
+
+# --- action selection: canonicalization + consensus ------------------------
+def _proposer(label: str, model: str, calls: list[dict]) -> PanelOutput:
+    return PanelOutput(label, model, ok=True, content=None, latency_ms=1, tool_calls=calls)
+
+
+def _call(name: str, args: str) -> list[dict]:
+    return [{"id": "x", "type": "function", "function": {"name": name, "arguments": args}}]
+
+
+def test_canonical_key_ignores_arg_key_order():
+    a = _call("edit", '{"path": "a.py", "text": "x"}')
+    b = _call("edit", '{"text": "x", "path": "a.py"}')
+    assert canonical_key(a) == canonical_key(b)
+
+
+def test_canonical_key_differs_on_different_args():
+    assert canonical_key(_call("read_file", '{"path": "a.py"}')) != canonical_key(
+        _call("read_file", '{"path": "b.py"}')
+    )
+
+
+def test_consensus_single_proposer():
+    p = _proposer("A", "test/alpha", _call("read_file", '{"path": "main.py"}'))
+    assert find_consensus([p]) is p
+
+
+def test_consensus_two_identical_returns_first():
+    a = _proposer("A", "test/alpha", _call("read_file", '{"path": "main.py"}'))
+    b = _proposer("B", "test/gamma", _call("read_file", '{"path": "main.py"}'))
+    assert find_consensus([a, b]) is a
+
+
+def test_no_consensus_when_two_differ():
+    a = _proposer("A", "test/alpha", _call("read_file", '{"path": "main.py"}'))
+    b = _proposer("B", "test/gamma", _call("run_bash", '{"cmd": "pytest"}'))
+    assert find_consensus([a, b]) is None
+
+
+def test_consensus_majority_of_three():
+    a = _proposer("A", "test/alpha", _call("read_file", '{"path": "main.py"}'))
+    b = _proposer("B", "test/gamma", _call("read_file", '{"path": "main.py"}'))
+    c = _proposer("C", "test/delta", _call("run_bash", '{"cmd": "ls"}'))
+    assert find_consensus([a, b, c]) is a
+
+
+def test_no_consensus_three_way_split():
+    a = _proposer("A", "test/alpha", _call("read_file", '{"path": "a.py"}'))
+    b = _proposer("B", "test/gamma", _call("read_file", '{"path": "b.py"}'))
+    c = _proposer("C", "test/delta", _call("run_bash", '{"cmd": "ls"}'))
+    assert find_consensus([a, b, c]) is None
+
+
+# --- action selection: judge tiebreak --------------------------------------
+def _agree():
+    a = _proposer("A", "test/alpha", _call("read_file", '{"path": "main.py"}'))
+    b = _proposer("B", "test/gamma", _call("read_file", '{"path": "main.py"}'))
+    return a, b
+
+
+def _diverge():
+    a = _proposer("A", "test/alpha", _call("read_file", '{"path": "a.py"}'))
+    b = _proposer("B", "test/gamma", _call("run_bash", '{"cmd": "pytest"}'))
+    return a, b
+
+
+async def test_action_consensus_skips_judge():
+    backend = FakeBackend()
+    a, b = _agree()
+    res = await select_action(backend, "test/gamma", "task", [a, b], max_tokens=256, timeout=30)
+    assert res.method == "consensus"
+    assert res.tool_calls == a.tool_calls
+    assert not any(stage == "action_judge" for stage, _ in backend.calls)
+
+
+async def test_action_judge_breaks_tie():
+    backend = FakeBackend(judge_pick_label="B")
+    a, b = _diverge()
+    res = await select_action(backend, "test/gamma", "task", [a, b], max_tokens=256, timeout=30)
+    assert res.method == "judge"
+    assert res.tool_calls == b.tool_calls
+    assert any(stage == "action_judge" for stage, _ in backend.calls)
+
+
+async def test_action_judge_failure_falls_back_to_top():
+    backend = FakeBackend(fail_stage="action_judge")
+    a, b = _diverge()
+    res = await select_action(backend, "test/gamma", "task", [a, b], max_tokens=256, timeout=30)
+    assert res.method == "fallback"
+    assert res.tool_calls == a.tool_calls
+
+
+async def test_action_no_judge_configured_uses_top():
+    backend = FakeBackend()
+    a, b = _diverge()
+    res = await select_action(backend, None, "task", [a, b], max_tokens=256, timeout=30)
+    assert res.method == "fallback"
+    assert res.tool_calls == a.tool_calls
+
+
+# --- planner + server integration ------------------------------------------
+AUTH = {"Authorization": "Bearer mofu-local"}
+ALL_PANEL_READ = {m: READ_MAIN for m in ("test/alpha", "test/gamma", "test/delta")}
+
+
+def _fusion_plan(test_config, backend):
+    return Resolver(test_config, backend).resolve("mofu/fusion")
+
+
+async def test_run_fusion_action_turn_returns_tool_calls(test_config):
+    backend = FakeBackend(panel_tool_calls=ALL_PANEL_READ)
+    plan = _fusion_plan(test_config, backend)
+    result = await run_fusion(backend, plan, MESSAGES, tools=TOOLS)
+    assert result.final_status == "ok"
+    assert result.content == ""
+    assert result.tool_calls == READ_MAIN
+    # consensus must skip the answer-synthesizer entirely
+    assert not any(stage == "synth" for stage, _ in backend.calls)
+
+
+async def test_run_fusion_answer_turn_still_synthesizes(test_config):
+    backend = FakeBackend()
+    plan = _fusion_plan(test_config, backend)
+    result = await run_fusion(backend, plan, MESSAGES, tools=TOOLS)
+    assert result.tool_calls is None
+    assert result.content.startswith("FINAL")
+
+
+def test_fusion_endpoint_action_turn_round_trip(test_config):
+    backend = FakeBackend(panel_tool_calls=ALL_PANEL_READ)
+    client = TestClient(create_app(test_config, backend=backend, trace_store=False))
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": MESSAGES, "tools": TOOLS},
+    )
+    assert resp.status_code == 200
+    choice = resp.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] is None
+    assert choice["message"]["tool_calls"] == READ_MAIN
+
+
+def test_fusion_action_turn_meta_reports_consensus(test_config):
+    backend = FakeBackend(panel_tool_calls=ALL_PANEL_READ)
+    client = TestClient(create_app(test_config, backend=backend, trace_store=False))
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": MESSAGES, "tools": TOOLS},
+    )
+    meta = resp.json()["mofu"]
+    assert meta["turn"] == "action"
+    assert meta["action_method"] == "consensus"
+
+
+def test_fusion_action_turn_trace_written(test_config, tmp_path):
+    from mofu.traces import TraceStore
+
+    store = TraceStore(tmp_path / "traces.sqlite")
+    backend = FakeBackend(panel_tool_calls=ALL_PANEL_READ)
+    client = TestClient(create_app(test_config, backend=backend, trace_store=store))
+    client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": MESSAGES, "tools": TOOLS},
+    )
+    traces = store.recent()
+    assert len(traces) == 1
+    assert traces[0]["mode"] == "fusion"
+    assert traces[0]["final_status"] == "ok"
+
+
+def test_fusion_streaming_action_turn_emits_tool_calls(test_config):
+    backend = FakeBackend(panel_tool_calls=ALL_PANEL_READ)
+    client = TestClient(create_app(test_config, backend=backend, trace_store=False))
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": MESSAGES, "tools": TOOLS, "stream": True},
+    )
+    assert resp.status_code == 200
+    assert "text/event-stream" in resp.headers["content-type"]
+    assert "tool_calls" in resp.text
+    assert "read_file" in resp.text
+    assert "[DONE]" in resp.text
