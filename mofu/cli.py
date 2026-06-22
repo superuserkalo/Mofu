@@ -13,6 +13,8 @@ from rich.table import Table
 from mofu import __version__, exporters
 from mofu.config import (
     ConfigError,
+    FusionModelConfig,
+    MofuConfig,
     config_exists,
     default_config_path,
     load_config,
@@ -51,6 +53,52 @@ def _port_available(host: str, port: int) -> bool:
             return True
         except OSError:
             return False
+
+
+def _expand_ref(ref: str, config: MofuConfig, registry: Registry, seen: set[str]) -> list[str]:
+    """Expand one config reference to concrete model ids, *ignoring* availability.
+    ``channel:``/``judge:`` refs are followed; aliases are resolved; concrete ids
+    pass through. ``seen`` guards against circular channel/judge references."""
+    if ref.startswith("channel:"):
+        if ref in seen:
+            return []
+        seen.add(ref)
+        channel = config.channels.get(ref[len("channel:"):])
+        out: list[str] = []
+        for cand in (channel.candidates if channel else []):
+            out.extend(_expand_ref(cand, config, registry, seen))
+        return out
+    if ref.startswith("judge:"):
+        if ref in seen:
+            return []
+        seen.add(ref)
+        judge = config.judges.get(ref) or config.judges.get(ref[len("judge:"):])
+        return _expand_ref(judge.model, config, registry, seen) if judge else []
+    return [registry.resolve_alias(ref)]
+
+
+def referenced_concrete_models(config: MofuConfig, registry: Registry) -> set[str]:
+    """Every concrete model id the config could route to, regardless of key
+    presence: channel candidates, fusion panel/judge/synthesizer, direct models,
+    and judges. This is what ``doctor`` checks for keys — channels alone miss
+    models that reference concrete ids (e.g. ``opencode/...``) inline."""
+    refs: list[str] = []
+    for channel in config.channels.values():
+        refs.extend(channel.candidates)
+    for spec in config.models.values():
+        if isinstance(spec, FusionModelConfig):
+            refs.extend(spec.panel)
+            refs.append(spec.judge)
+            if spec.synthesizer:
+                refs.append(spec.synthesizer)
+        else:  # DirectModelConfig
+            refs.append(spec.model)
+    for judge in config.judges.values():
+        refs.append(judge.model)
+    out: set[str] = set()
+    for ref in refs:
+        out.update(_expand_ref(ref, config, registry, set()))
+    return out
 
 
 # --- init ------------------------------------------------------------------
@@ -154,10 +202,7 @@ def doctor() -> None:
 
         backend = get_default_backend()
         registry = Registry(config.registry.aliases)
-        concretes: set[str] = set()
-        for ch in config.channels.values():
-            for cand in ch.candidates:
-                concretes.add(registry.resolve_alias(cand))
+        concretes = referenced_concrete_models(config, registry)
         present, missing = [], []
         for model in sorted(concretes):
             if is_local_model(model):
