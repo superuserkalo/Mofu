@@ -251,6 +251,37 @@ def test_fusion_action_turn_trace_written(test_config, tmp_path):
     assert traces[0]["final_status"] == "ok"
 
 
+async def test_merged_mode_skips_judge_and_synthesizes(test_config):
+    backend = FakeBackend()
+    plan = _fusion_plan(test_config, backend)
+    plan.output = "merged"
+    result = await run_fusion(backend, plan, MESSAGES)
+    assert result.final_status == "ok"
+    assert result.content.startswith("FINAL")          # synthesizer ran
+    assert result.context.judge is None                # judge skipped
+    assert not any(stage == "judge" for stage, _ in backend.calls)
+
+
+async def test_pick_mode_returns_top_member_no_judge_no_synth(test_config):
+    backend = FakeBackend()
+    plan = _fusion_plan(test_config, backend)
+    plan.output = "pick"
+    result = await run_fusion(backend, plan, MESSAGES)
+    assert result.final_status == "ok"
+    assert result.content.startswith("PANEL")          # a raw panel answer
+    assert result.synth is None
+    assert not any(stage in ("judge", "synth") for stage, _ in backend.calls)
+
+
+async def test_synthesize_mode_unchanged(test_config):
+    backend = FakeBackend()
+    plan = _fusion_plan(test_config, backend)
+    assert plan.output == "synthesize"
+    result = await run_fusion(backend, plan, MESSAGES)
+    assert result.content.startswith("FINAL")
+    assert result.context.judge is not None
+
+
 def test_fusion_streaming_action_turn_emits_tool_calls(test_config):
     backend = FakeBackend(panel_tool_calls=ALL_PANEL_READ)
     client = TestClient(create_app(test_config, backend=backend, trace_store=False))

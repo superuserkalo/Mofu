@@ -527,7 +527,7 @@ async def prepare_fusion(
         )
 
     judge: JudgeResult | None = None
-    if plan.judge:
+    if plan.output == "synthesize" and plan.judge:
         judge = await run_judge(
             backend, plan.judge, task_text, successes,
             max_tokens=min(plan.max_panel_tokens, 2048), timeout=plan.timeout_seconds,
@@ -586,6 +586,15 @@ async def _run_fusion(
             content="", context=ctx, synth=None, usage=empty_usage(),
             warnings=list(ctx.warnings), final_status="degraded" if degraded else "ok",
             tool_calls=ctx.action.tool_calls,
+        )
+
+    # pick: no authoring — return the highest-priority panel member verbatim.
+    if plan.output == "pick":
+        best = ctx.successes[0]
+        return FusionResult(
+            content=best.content or "", context=ctx, synth=None,
+            usage=best.usage or empty_usage(), warnings=list(ctx.warnings),
+            final_status="ok",
         )
 
     synth = await run_synthesis(
