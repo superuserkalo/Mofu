@@ -5,7 +5,12 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+import asyncio
+
+import pytest
+
 from mofu.fusion import (
+    FusionTimeoutError,
     PanelOutput,
     canonical_key,
     find_consensus,
@@ -187,6 +192,33 @@ def test_fusion_endpoint_action_turn_round_trip(test_config):
     assert choice["finish_reason"] == "tool_calls"
     assert choice["message"]["content"] is None
     assert choice["message"]["tool_calls"] == READ_MAIN
+
+
+class _SlowBackend(FakeBackend):
+    def __init__(self, delay: float, **kw):
+        super().__init__(**kw)
+        self.delay = delay
+
+    async def complete(self, model, messages, **kwargs):
+        await asyncio.sleep(self.delay)
+        return await super().complete(model, messages, **kwargs)
+
+
+async def test_request_timeout_caps_runaway_fusion(test_config):
+    backend = _SlowBackend(delay=0.2)
+    plan = _fusion_plan(test_config, backend)
+    plan.request_timeout_seconds = 0.05  # cap below a single stage's latency
+    with pytest.raises(FusionTimeoutError):
+        await run_fusion(backend, plan, MESSAGES)
+
+
+async def test_no_request_timeout_completes(test_config):
+    # Cap unset (None) => behaves exactly as before, no global deadline.
+    backend = _SlowBackend(delay=0.01)
+    plan = _fusion_plan(test_config, backend)
+    assert plan.request_timeout_seconds is None
+    result = await run_fusion(backend, plan, MESSAGES)
+    assert result.final_status == "ok"
 
 
 def test_fusion_action_turn_meta_reports_consensus(test_config):

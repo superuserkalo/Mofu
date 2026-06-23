@@ -114,6 +114,7 @@ class FusionPlan:
     max_panel_tokens: int
     max_final_tokens: int
     timeout_seconds: int
+    request_timeout_seconds: int | None = None
     panel_sources: list[str] = field(default_factory=list)
     mode: str = "fusion"
 
@@ -231,5 +232,6 @@ class Resolver:
             virtual_model=name, preset=spec.preset, panel=panel,
             judge=judge, synthesizer=synthesizer,
             max_panel_tokens=spec.max_panel_tokens, max_final_tokens=spec.max_final_tokens,
-            timeout_seconds=spec.timeout_seconds, panel_sources=sources,
+            timeout_seconds=spec.timeout_seconds,
+            request_timeout_seconds=spec.request_timeout_seconds, panel_sources=sources,
         )

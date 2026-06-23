@@ -62,6 +62,9 @@ class FusionModelConfig(BaseModel):
     max_panel_tokens: int = 4096
     max_final_tokens: int = 8192
     timeout_seconds: int = 120
+    # Optional hard wall-clock cap on the whole panel+judge+synth pipeline.
+    # None = no global cap (per-stage timeout_seconds still applies).
+    request_timeout_seconds: int | None = None
 
 
 ModelConfig = Annotated[

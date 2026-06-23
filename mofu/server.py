@@ -24,6 +24,7 @@ from mofu.config import ConfigError, MofuConfig, default_config, load_config
 from mofu.fusion import (
     AllPanelFailedError,
     FusionResult,
+    FusionTimeoutError,
     prepare_fusion,
     run_fusion,
     stream_synthesis,
@@ -192,6 +193,10 @@ def _install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AllPanelFailedError)
     async def _all_panel(_r: Request, exc: AllPanelFailedError) -> JSONResponse:
         return _error_response(502, str(exc), "upstream_error", "all_panel_failed")
+
+    @app.exception_handler(FusionTimeoutError)
+    async def _fusion_timeout(_r: Request, exc: FusionTimeoutError) -> JSONResponse:
+        return _error_response(504, str(exc), "timeout_error", "fusion_timeout")
 
     @app.exception_handler(ConfigError)
     async def _config(_r: Request, exc: ConfigError) -> JSONResponse:

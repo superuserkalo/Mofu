@@ -436,6 +436,10 @@ class AllPanelFailedError(Exception):
     """Every panel model failed; the request cannot be completed."""
 
 
+class FusionTimeoutError(Exception):
+    """The whole fusion pipeline exceeded the configured global wall-clock cap."""
+
+
 @dataclass
 class FusionContext:
     plan: FusionPlan
@@ -542,6 +546,29 @@ async def prepare_fusion(
 
 
 async def run_fusion(
+    backend: LLMBackend, plan: FusionPlan, messages: list[dict],
+    *, temperature: float | None = None, health: HealthTracker | None = None,
+    tools: list[dict] | None = None, tool_choice: Any | None = None,
+) -> FusionResult:
+    """Run a fusion request. If ``plan.request_timeout_seconds`` is set, the whole
+    panel+judge+synth pipeline is bounded by that wall-clock cap (a ceiling that
+    only fires on a runaway; it never adds latency to a normal request)."""
+    coro = _run_fusion(
+        backend, plan, messages, temperature=temperature, health=health,
+        tools=tools, tool_choice=tool_choice,
+    )
+    if not plan.request_timeout_seconds:
+        return await coro
+    try:
+        return await asyncio.wait_for(coro, timeout=plan.request_timeout_seconds)
+    except asyncio.TimeoutError:
+        raise FusionTimeoutError(
+            f"Fusion exceeded the {plan.request_timeout_seconds}s request cap "
+            f"for {plan.virtual_model}."
+        )
+
+
+async def _run_fusion(
     backend: LLMBackend, plan: FusionPlan, messages: list[dict],
     *, temperature: float | None = None, health: HealthTracker | None = None,
     tools: list[dict] | None = None, tool_choice: Any | None = None,
