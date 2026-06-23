@@ -62,3 +62,22 @@ def test_no_backend_available_raises(test_config):
     resolver = Resolver(test_config, backend)
     with pytest.raises(NoBackendAvailableError):
         resolver.resolve("mofu/fast")
+
+
+def test_fusion_plan_carries_output_mode():
+    from mofu.config import MofuConfig
+    from mofu.routing import Resolver
+    from tests.conftest import FakeBackend, TEST_CONFIG_DICT
+
+    cfg_dict = {**TEST_CONFIG_DICT}
+    cfg_dict["models"] = {**cfg_dict["models"]}
+    cfg_dict["models"]["mofu/merged"] = {
+        "type": "fusion", "preset": "quality", "output": "merged",
+        "panel": ["channel:alpha", "test/delta"], "judge": "judge:best",
+        "synthesizer": "channel:alpha",
+    }
+    cfg = MofuConfig.model_validate(cfg_dict)
+    backend = FakeBackend()
+    resolver = Resolver(cfg, backend)
+    assert resolver.resolve("mofu/merged").output == "merged"
+    assert resolver.resolve("mofu/fusion").output == "synthesize"  # default

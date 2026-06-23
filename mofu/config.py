@@ -59,6 +59,7 @@ class FusionModelConfig(BaseModel):
     panel: list[str] = Field(default_factory=list)
     judge: str = "judge:best"
     synthesizer: str = ""
+    output: Literal["synthesize", "merged", "pick"] = "synthesize"
     max_panel_tokens: int = 4096
     max_final_tokens: int = 8192
     timeout_seconds: int = 120
