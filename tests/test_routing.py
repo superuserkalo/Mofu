@@ -29,11 +29,11 @@ def test_fusion_plan_one_model_per_entry(test_config):
     assert plan.synthesizer == "test/alpha"
 
 
-def test_budget_preset_trims_panel(test_config):
+def test_preset_does_not_trim_panel(test_config):
     resolver = Resolver(test_config, FakeBackend())
     plan = resolver.resolve("mofu/fusion-budget")
     assert isinstance(plan, FusionPlan)
-    assert len(plan.panel) == 2  # budget preset caps at 2
+    assert plan.panel == ["test/alpha", "test/beta", "test/gamma"]
 
 
 def test_channel_falls_through_to_available_candidate(test_config):
@@ -81,3 +81,72 @@ def test_fusion_plan_carries_output_mode():
     resolver = Resolver(cfg, backend)
     assert resolver.resolve("mofu/merged").output == "merged"
     assert resolver.resolve("mofu/fusion").output == "synthesize"  # default
+
+
+def test_fusion_plan_carries_quorum_fields():
+    from mofu.config import MofuConfig
+    from mofu.routing import Resolver
+    from tests.conftest import FakeBackend, TEST_CONFIG_DICT
+
+    cfg_dict = {**TEST_CONFIG_DICT}
+    cfg_dict["models"] = {**cfg_dict["models"]}
+    cfg_dict["models"]["mofu/quorum"] = {
+        "type": "fusion", "preset": "quality",
+        "panel": ["channel:alpha", "test/delta"], "judge": "judge:best",
+        "synthesizer": "channel:alpha", "min_panel": 0.5,
+        "straggler_grace_seconds": 3.0,
+    }
+    cfg = MofuConfig.model_validate(cfg_dict)
+    plan = Resolver(cfg, FakeBackend()).resolve("mofu/quorum")
+    assert plan.min_panel == 0.5
+    assert plan.straggler_grace_seconds == 3.0
+    default = Resolver(cfg, FakeBackend()).resolve("mofu/fusion")
+    assert default.min_panel == 1.0
+    assert default.straggler_grace_seconds == 0.0
+
+
+def test_fusion_plan_carries_model_and_stage_options():
+    from mofu.config import MofuConfig
+    from mofu.routing import Resolver
+    from tests.conftest import FakeBackend, TEST_CONFIG_DICT
+
+    cfg_dict = {**TEST_CONFIG_DICT}
+    cfg_dict["models"] = {**cfg_dict["models"]}
+    cfg_dict["models"]["mofu/options"] = {
+        "type": "fusion",
+        "preset": "quality",
+        "panel": [
+            {
+                "model": "test/alpha",
+                "options": {"temperature": 1.0, "thinking": "high"},
+            },
+            "test/delta",
+        ],
+        "options": {
+            "test/delta": {"temperature": 0.0, "reasoning_effort": "high"},
+        },
+        "stages": {
+            "panel": {"top_p": 0.9},
+            "synth": {"thinking": "medium"},
+        },
+        "judge": {
+            "model": "judge:best",
+            "options": {"temperature": 0.0},
+        },
+        "synthesizer": {
+            "model": "channel:alpha",
+            "temperature": 0.2,
+        },
+    }
+
+    plan = Resolver(MofuConfig.model_validate(cfg_dict), FakeBackend()).resolve("mofu/options")
+
+    assert plan.panel == ["test/alpha", "test/delta"]
+    assert plan.panel_options == [
+        {"temperature": 1.0, "thinking": "high"},
+        {"temperature": 0.0, "reasoning_effort": "high"},
+    ]
+    assert plan.stage_options["panel"] == {"top_p": 0.9}
+    assert plan.stage_options["synth"] == {"thinking": "medium"}
+    assert plan.judge_options == {"temperature": 0.0}
+    assert plan.synthesizer_options == {"temperature": 0.2}

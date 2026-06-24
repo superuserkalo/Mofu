@@ -4,36 +4,28 @@ This is where config + registry + availability + health meet. A virtual model
 name like ``mofu/fusion-coder`` becomes a :class:`FusionPlan` of concrete backend
 ids; ``mofu/fast`` becomes a :class:`DirectPlan`. Channel references expand to the
 best *available* candidate (provider key present, not in cooldown), so partial-key
-setups still resolve. Also holds the small preset and in-memory health logic.
+setups still resolve. Also holds routing metadata and in-memory health logic.
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from mofu.backend import LLMBackend
-from mofu.config import DirectModelConfig, FusionModelConfig, MofuConfig
+from mofu.config import (
+    DirectModelConfig,
+    FusionModelConfig,
+    ModelRefConfig,
+    MofuConfig,
+    model_ref_name,
+    model_ref_options,
+)
 from mofu.registry import Registry, is_local_model, select_channel_candidates
 
 CHANNEL_PREFIX = "channel:"
 JUDGE_PREFIX = "judge:"
-
-# --- Presets ---------------------------------------------------------------
-# Coarse caps over a fusion model so e.g. a `budget` model can't fan out to 6
-# frontier models. The config still owns the specifics; this just bounds them.
-_PANEL_CAP_BY_PRESET: dict[str, int] = {
-    "quality": 4,
-    "budget": 2,
-    "fast": 1,
-    "local-private": 3,
-    "custom": 8,
-}
-
-
-def panel_cap(preset: str) -> int:
-    return _PANEL_CAP_BY_PRESET.get(preset, _PANEL_CAP_BY_PRESET["custom"])
-
 
 # --- Health / fallbacks ----------------------------------------------------
 RATE_LIMIT_COOLDOWN_S = 60.0
@@ -101,6 +93,7 @@ class DirectPlan:
     virtual_model: str
     model: str
     candidates: list[str] = field(default_factory=list)
+    options: dict[str, Any] = field(default_factory=dict)
     mode: str = "direct"
 
 
@@ -116,7 +109,13 @@ class FusionPlan:
     timeout_seconds: int
     request_timeout_seconds: int | None = None
     panel_sources: list[str] = field(default_factory=list)
+    panel_options: list[dict[str, Any]] = field(default_factory=list)
+    judge_options: dict[str, Any] = field(default_factory=dict)
+    synthesizer_options: dict[str, Any] = field(default_factory=dict)
+    stage_options: dict[str, dict[str, Any]] = field(default_factory=dict)
     output: str = "synthesize"
+    min_panel: float = 1.0
+    straggler_grace_seconds: float = 0.0
     mode: str = "fusion"
 
 
@@ -163,9 +162,10 @@ class Resolver:
         resolved = self.resolve_ref(ref)
         return resolved[0] if resolved else None
 
-    def _candidate_hint(self, ref: str) -> str:
+    def _candidate_hint(self, ref: str | ModelRefConfig) -> str:
         """Concrete candidate ids for a ref, ignoring availability — used to tell
         the user which API key would unblock a model."""
+        ref = model_ref_name(ref) if not isinstance(ref, str) else ref
         if ref.startswith(CHANNEL_PREFIX):
             channel = self.config.channels.get(ref[len(CHANNEL_PREFIX):])
             cands = channel.candidates if channel else []
@@ -197,25 +197,38 @@ class Resolver:
         return DirectPlan(virtual_model=model_name, model=concrete, candidates=[concrete])
 
     def _direct_plan(self, name: str, spec: DirectModelConfig) -> DirectPlan:
-        candidates = self.resolve_ref(spec.model)
+        ref = model_ref_name(spec.model)
+        candidates = self.resolve_ref(ref)
         if not candidates:
             raise NoBackendAvailableError(
                 f"No available backend for '{name}'. Set an API key for one of: "
-                f"{self._candidate_hint(spec.model)}."
+                f"{self._candidate_hint(ref)}."
             )
-        return DirectPlan(virtual_model=name, model=candidates[0], candidates=candidates)
+        options = {**spec.options.to_kwargs(), **model_ref_options(spec.model)}
+        return DirectPlan(virtual_model=name, model=candidates[0], candidates=candidates, options=options)
+
+    def _model_options(self, spec: FusionModelConfig, source: str, concrete: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if source in spec.options:
+            out.update(spec.options[source].to_kwargs())
+        if concrete in spec.options:
+            out.update(spec.options[concrete].to_kwargs())
+        return out
 
     def _fusion_plan(self, name: str, spec: FusionModelConfig) -> FusionPlan:
-        cap = panel_cap(spec.preset)
         panel: list[str] = []
         sources: list[str] = []
+        panel_options: list[dict[str, Any]] = []
         for entry in spec.panel:
-            top = self._first(entry)
+            ref = model_ref_name(entry)
+            top = self._first(ref)
             if top and top not in panel:
                 panel.append(top)
-                sources.append(entry)
-            if len(panel) >= cap:
-                break
+                sources.append(ref)
+                panel_options.append({
+                    **self._model_options(spec, ref, top),
+                    **model_ref_options(entry),
+                })
 
         if not panel:
             hints = ", ".join(self._candidate_hint(e) for e in spec.panel[:2])
@@ -224,10 +237,21 @@ class Resolver:
                 f"API key for its panel (e.g. {hints})."
             )
 
-        judge = self._first(spec.judge) if spec.judge else None
-        synthesizer = self._first(spec.synthesizer) if spec.synthesizer else None
+        judge_ref = model_ref_name(spec.judge) if spec.judge else ""
+        judge = self._first(judge_ref) if judge_ref else None
+        judge_options = (
+            {**self._model_options(spec, judge_ref, judge), **model_ref_options(spec.judge)}
+            if judge else {}
+        )
+        synth_ref = model_ref_name(spec.synthesizer) if spec.synthesizer else ""
+        synthesizer = self._first(synth_ref) if synth_ref else None
+        synthesizer_options = (
+            {**self._model_options(spec, synth_ref, synthesizer), **model_ref_options(spec.synthesizer)}
+            if synthesizer else {}
+        )
         if synthesizer is None:
             synthesizer = panel[0]  # fall back to the strongest available panel member
+            synthesizer_options = dict(panel_options[0])
 
         return FusionPlan(
             virtual_model=name, preset=spec.preset, panel=panel,
@@ -235,5 +259,11 @@ class Resolver:
             max_panel_tokens=spec.max_panel_tokens, max_final_tokens=spec.max_final_tokens,
             timeout_seconds=spec.timeout_seconds,
             request_timeout_seconds=spec.request_timeout_seconds, panel_sources=sources,
+            panel_options=panel_options,
+            judge_options=judge_options,
+            synthesizer_options=synthesizer_options,
+            stage_options={k: v.to_kwargs() for k, v in spec.stages.items()},
             output=spec.output,
+            min_panel=spec.min_panel,
+            straggler_grace_seconds=spec.straggler_grace_seconds,
         )

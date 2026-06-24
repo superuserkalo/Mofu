@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -24,6 +25,35 @@ from mofu.backend import LLMBackend, empty_usage
 from mofu.routing import FusionPlan, HealthTracker, classify_error
 
 DEFAULT_TEMPERATURE = 0.2
+_MANAGED_OPTION_KEYS = {"max_tokens", "temperature", "timeout"}
+
+
+def _merge_options(*options: dict[str, Any] | None) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for opt in options:
+        if opt:
+            merged.update({k: v for k, v in opt.items() if v is not None})
+    return merged
+
+
+def _stage_options(plan: FusionPlan, *names: str) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for name in names:
+        merged.update(plan.stage_options.get(name, {}))
+    return merged
+
+
+def _call_kwargs(
+    *, max_tokens: int, temperature: float, timeout: float,
+    options: dict[str, Any] | None = None, extra: dict[str, Any] | None = None,
+) -> tuple[int, float, float, dict[str, Any]]:
+    opts = _merge_options(options)
+    call_max_tokens = int(opts.pop("max_tokens", max_tokens))
+    call_temperature = float(opts.pop("temperature", temperature))
+    call_timeout = float(opts.pop("timeout", timeout))
+    call_extra = {k: v for k, v in opts.items() if k not in _MANAGED_OPTION_KEYS}
+    call_extra.update(extra or {})
+    return call_max_tokens, call_temperature, call_timeout, call_extra
 
 
 # --- Judge schema ----------------------------------------------------------
@@ -156,15 +186,22 @@ class PanelOutput:
 
 async def _run_panel_one(
     backend: LLMBackend, index: int, model: str, messages: list[dict],
-    *, max_tokens: int, temperature: float, timeout: float, extra: dict | None = None,
+    *, max_tokens: int, temperature: float, timeout: float,
+    options: dict[str, Any] | None = None, extra: dict | None = None,
 ) -> PanelOutput:
     label = label_for(index)
     start = time.perf_counter()
     try:
+        call_max_tokens, call_temperature, call_timeout, call_extra = _call_kwargs(
+            max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+            options=options, extra=extra,
+        )
         result = await asyncio.wait_for(
-            backend.complete(model, messages, max_tokens=max_tokens, temperature=temperature,
-                             timeout=timeout, **(extra or {})),
-            timeout=timeout + 5,
+            backend.complete(
+                model, messages, max_tokens=call_max_tokens,
+                temperature=call_temperature, timeout=call_timeout, **call_extra,
+            ),
+            timeout=call_timeout + 5,
         )
         elapsed = int((time.perf_counter() - start) * 1000)
         content = (result.content or "").strip()
@@ -187,23 +224,67 @@ async def run_panel(
     backend: LLMBackend, models: list[str], messages: list[dict],
     *, max_tokens: int, temperature: float, timeout: float,
     tools: list[dict] | None = None, tool_choice: Any | None = None,
+    model_options: list[dict[str, Any]] | None = None,
+    stage_options: dict[str, Any] | None = None,
+    min_panel: float = 1.0, straggler_grace: float = 0.0,
 ) -> list[PanelOutput]:
-    """Run every panel model in parallel. Failures are captured, not raised.
+    """Run panel models in parallel. Failures are captured, not raised.
 
     When the client supplied ``tools``, they are forwarded to each panel member so
-    members can propose a tool call (an *action turn*)."""
+    members can propose a tool call (an *action turn*). With ``min_panel`` below
+    1.0, Mofu proceeds after enough successes and cancels pending stragglers."""
     panel_messages = build_panel_messages(messages)
     extra: dict[str, Any] = {}
     if tools is not None:
         extra["tools"] = tools
     if tool_choice is not None:
         extra["tool_choice"] = tool_choice
-    tasks = [
-        _run_panel_one(backend, i, model, panel_messages,
-                       max_tokens=max_tokens, temperature=temperature, timeout=timeout, extra=extra)
+    resolved_model_options = model_options or []
+    tasks: dict[asyncio.Task[PanelOutput], int] = {
+        asyncio.create_task(
+            _run_panel_one(
+                backend, i, model, panel_messages,
+                max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+                options=_merge_options(
+                    stage_options,
+                    resolved_model_options[i] if i < len(resolved_model_options) else {},
+                ),
+                extra=extra,
+            )
+        ): i
         for i, model in enumerate(models)
-    ]
-    return list(await asyncio.gather(*tasks))
+    }
+    needed = _quorum_needed(len(models), min_panel)
+    by_index: dict[int, PanelOutput] = {}
+    successes = 0
+    pending = set(tasks)
+
+    while pending and successes < needed:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            out = task.result()
+            by_index[tasks[task]] = out
+            if out.ok:
+                successes += 1
+
+    if pending and straggler_grace > 0:
+        done, pending = await asyncio.wait(pending, timeout=straggler_grace)
+        for task in done:
+            by_index[tasks[task]] = task.result()
+
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    return [by_index[i] for i in sorted(by_index)]
+
+
+def _quorum_needed(n: int, min_panel: float) -> int:
+    """Return the number of successful panel members needed before proceeding."""
+    floor = min(2, n)
+    needed = max(floor, math.ceil(min_panel * n))
+    return min(needed, n)
 
 
 # --- Action selection (tool turns) -----------------------------------------
@@ -303,6 +384,7 @@ class ActionResult:
 async def select_action(
     backend: LLMBackend, judge_model: str | None, task_text: str,
     proposers: list[PanelOutput], *, max_tokens: int, timeout: float,
+    options: dict[str, Any] | None = None,
 ) -> ActionResult:
     """Pick one proposed action verbatim. Consensus short-circuits the judge; a
     divergent turn asks the judge; a missing/failed judge falls back to the
@@ -320,8 +402,12 @@ async def select_action(
     messages = build_action_judge_messages(task_text, rendered)
     start = time.perf_counter()
     try:
+        call_max_tokens, call_temperature, call_timeout, call_extra = _call_kwargs(
+            max_tokens=max_tokens, temperature=0.0, timeout=timeout, options=options,
+        )
         result = await backend.complete(
-            judge_model, messages, max_tokens=max_tokens, temperature=0.0, timeout=timeout
+            judge_model, messages, max_tokens=call_max_tokens,
+            temperature=call_temperature, timeout=call_timeout, **call_extra,
         )
     except Exception as exc:  # noqa: BLE001 - judge failing must not kill the turn
         elapsed = int((time.perf_counter() - start) * 1000)
@@ -380,12 +466,18 @@ def parse_judge(text: str) -> JudgeAnalysis | None:
 
 async def run_judge(
     backend: LLMBackend, judge_model: str, task_text: str, successes: list[PanelOutput],
-    *, max_tokens: int, timeout: float,
+    *, max_tokens: int, timeout: float, options: dict[str, Any] | None = None,
 ) -> JudgeResult:
     messages = build_judge_messages(task_text, [(p.label, p.content or "") for p in successes])
     start = time.perf_counter()
     try:
-        result = await backend.complete(judge_model, messages, max_tokens=max_tokens, temperature=0.0, timeout=timeout)
+        call_max_tokens, call_temperature, call_timeout, call_extra = _call_kwargs(
+            max_tokens=max_tokens, temperature=0.0, timeout=timeout, options=options,
+        )
+        result = await backend.complete(
+            judge_model, messages, max_tokens=call_max_tokens,
+            temperature=call_temperature, timeout=call_timeout, **call_extra,
+        )
     except Exception as exc:  # noqa: BLE001
         elapsed = int((time.perf_counter() - start) * 1000)
         return JudgeResult(judge_model, ok=False, parsed=False, analysis=None, raw=None,
@@ -412,13 +504,20 @@ async def run_synthesis(
     backend: LLMBackend, synth_model: str, task_text: str,
     successes: list[PanelOutput], judge_text: str | None,
     *, max_tokens: int, temperature: float, timeout: float,
+    options: dict[str, Any] | None = None,
 ) -> SynthResult:
     messages = build_synthesis_messages(
         task_text, [(p.label, p.content or "") for p in successes], judge_text
     )
     start = time.perf_counter()
     try:
-        result = await backend.complete(synth_model, messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout)
+        call_max_tokens, call_temperature, call_timeout, call_extra = _call_kwargs(
+            max_tokens=max_tokens, temperature=temperature, timeout=timeout, options=options,
+        )
+        result = await backend.complete(
+            synth_model, messages, max_tokens=call_max_tokens,
+            temperature=call_temperature, timeout=call_timeout, **call_extra,
+        )
     except Exception as exc:  # noqa: BLE001
         elapsed = int((time.perf_counter() - start) * 1000)
         return SynthResult(synth_model, ok=False, content=None, usage=empty_usage(),
@@ -493,6 +592,9 @@ async def prepare_fusion(
         backend, plan.panel, messages,
         max_tokens=plan.max_panel_tokens, temperature=temp, timeout=plan.timeout_seconds,
         tools=tools, tool_choice=tool_choice,
+        model_options=plan.panel_options,
+        stage_options=_stage_options(plan, "panel"),
+        min_panel=plan.min_panel, straggler_grace=plan.straggler_grace_seconds,
     )
     if health:
         for p in panel_outputs:
@@ -516,6 +618,10 @@ async def prepare_fusion(
         action = await select_action(
             backend, plan.judge, task_text, proposers,
             max_tokens=min(plan.max_panel_tokens, 2048), timeout=plan.timeout_seconds,
+            options=_merge_options(
+                _stage_options(plan, "judge", "action_judge"),
+                plan.judge_options,
+            ),
         )
         if health and action.judge and action.judge.model:
             (health.record_success if action.judge.ok else health.record_failure)(action.judge.model)
@@ -531,6 +637,7 @@ async def prepare_fusion(
         judge = await run_judge(
             backend, plan.judge, task_text, successes,
             max_tokens=min(plan.max_panel_tokens, 2048), timeout=plan.timeout_seconds,
+            options=_merge_options(_stage_options(plan, "judge"), plan.judge_options),
         )
         if health and judge.model:
             (health.record_success if judge.ok else health.record_failure)(judge.model)
@@ -601,6 +708,10 @@ async def _run_fusion(
         backend, plan.synthesizer or ctx.successes[0].model, ctx.task_text,
         ctx.successes, ctx.judge_text,
         max_tokens=plan.max_final_tokens, temperature=temp, timeout=plan.timeout_seconds,
+        options=_merge_options(
+            _stage_options(plan, "synth", "synthesizer"),
+            plan.synthesizer_options,
+        ),
     )
     if health:
         (health.record_success if synth.ok else health.record_failure)(synth.model)
@@ -631,9 +742,17 @@ async def stream_synthesis(
     synth_model = plan.synthesizer or ctx.successes[0].model
     emitted = False
     try:
+        call_max_tokens, call_temperature, call_timeout, call_extra = _call_kwargs(
+            max_tokens=plan.max_final_tokens, temperature=temp, timeout=plan.timeout_seconds,
+            options=_merge_options(
+                _stage_options(plan, "synth", "synthesizer"),
+                plan.synthesizer_options,
+            ),
+        )
         async for delta in backend.stream(
             synth_model, synth_messages,
-            max_tokens=plan.max_final_tokens, temperature=temp, timeout=plan.timeout_seconds,
+            max_tokens=call_max_tokens, temperature=call_temperature,
+            timeout=call_timeout, **call_extra,
         ):
             emitted = True
             yield delta

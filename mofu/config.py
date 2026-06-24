@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mofu.env import load_env
 
@@ -48,18 +48,85 @@ class ChannelConfig(BaseModel):
     candidates: list[str] = Field(default_factory=list)
 
 
+class ModelOptionsConfig(BaseModel):
+    """Provider call options. Known fields are documented; extra fields are
+    preserved for provider-specific passthrough."""
+
+    model_config = ConfigDict(extra="allow")
+
+    temperature: float | None = None
+    top_p: float | None = None
+    stop: Any | None = None
+    response_format: dict[str, Any] | None = None
+    reasoning_effort: Any | None = None
+    thinking: Any | None = None
+    max_tokens: int | None = None
+    timeout: float | None = None
+
+    def to_kwargs(self) -> dict[str, Any]:
+        data = self.model_dump(exclude_none=True)
+        data.update({k: v for k, v in (self.model_extra or {}).items() if v is not None})
+        return data
+
+
+class ModelCallConfig(BaseModel):
+    """A concrete or resolvable model reference plus call options.
+
+    This is the call primitive used by current `fusion` and future
+    `fusion_graph`. A plain string is still accepted everywhere this appears.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    options: ModelOptionsConfig = Field(default_factory=ModelOptionsConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _collect_inline_options(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return {"model": value}
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        options = dict(data.get("options") or {})
+        for key in list(data):
+            if key not in {"model", "options"}:
+                options[key] = data.pop(key)
+        data["options"] = options
+        return data
+
+
+ModelRefConfig = Union[str, ModelCallConfig]
+
+
+def model_ref_name(ref: ModelRefConfig) -> str:
+    return ref if isinstance(ref, str) else ref.model
+
+
+def model_ref_options(ref: ModelRefConfig) -> dict[str, Any]:
+    return {} if isinstance(ref, str) else ref.options.to_kwargs()
+
+
 class DirectModelConfig(BaseModel):
     type: Literal["direct"] = "direct"
-    model: str
+    model: ModelRefConfig
+    options: ModelOptionsConfig = Field(default_factory=ModelOptionsConfig)
 
 
 class FusionModelConfig(BaseModel):
     type: Literal["fusion"] = "fusion"
     preset: str = "quality"
-    panel: list[str] = Field(default_factory=list)
-    judge: str = "judge:best"
-    synthesizer: str = ""
+    panel: list[ModelRefConfig] = Field(default_factory=list)
+    judge: ModelRefConfig = "judge:best"
+    synthesizer: ModelRefConfig = ""
     output: Literal["synthesize", "merged", "pick"] = "synthesize"
+    # Per-concrete-model defaults, keyed by model id or source ref.
+    options: dict[str, ModelOptionsConfig] = Field(default_factory=dict)
+    # Per-stage defaults: panel, judge, action_judge, synth/synthesizer.
+    stages: dict[str, ModelOptionsConfig] = Field(default_factory=dict)
+    min_panel: float = 1.0
+    straggler_grace_seconds: float = 0.0
     max_panel_tokens: int = 4096
     max_final_tokens: int = 8192
     timeout_seconds: int = 120
@@ -181,6 +248,9 @@ models:
     model: channel:frontier_fast
 
   # The flagship fusion model. Multiple panel models -> judge -> synthesizer.
+  # Optional: output: synthesize (default) | merged | pick  (see docs/config/output-modes.md)
+  # Optional: per-model/stage options for temperature/thinking (see docs/config/options.md)
+  # Optional latency lever: min_panel (1.0=all) + straggler_grace_seconds (see docs/config/quorum.md)
   mofu/fusion-coder:
     type: fusion
     preset: quality

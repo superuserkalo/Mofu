@@ -42,6 +42,7 @@ from mofu.routing import (
 from mofu.traces import Trace, TraceStore
 
 DEFAULT_DIRECT_TIMEOUT = 120.0
+_MANAGED_OPTION_KEYS = {"max_tokens", "temperature", "timeout"}
 
 
 # --- OpenAI-compatible request/response shapes -----------------------------
@@ -67,6 +68,9 @@ class ChatCompletionRequest(BaseModel):
         for key in ("top_p", "stop", "tools", "tool_choice", "response_format"):
             value = getattr(self, key, None)
             if value is not None:
+                out[key] = value
+        for key, value in (self.model_extra or {}).items():
+            if key not in out and value is not None:
                 out[key] = value
         return out
 
@@ -233,7 +237,7 @@ def _require_auth(request: Request) -> None:
 
 async def _execute_direct(
     state: AppState, plan: DirectPlan, messages: list[dict],
-    *, temperature: float | None, max_tokens: int | None, extra: dict[str, Any],
+    *, temperature: float | None, max_tokens: int | None, timeout: float, extra: dict[str, Any],
 ) -> tuple[CompletionResult, list[dict]]:
     """Run a direct completion with simple fallback across candidates."""
     candidates = plan.candidates or [plan.model]
@@ -244,7 +248,7 @@ async def _execute_direct(
         try:
             result = await state.backend.complete(
                 model, messages, max_tokens=max_tokens, temperature=temperature,
-                timeout=DEFAULT_DIRECT_TIMEOUT, **extra,
+                timeout=timeout, **extra,
             )
             state.health.record_success(model)
             attempts.append({"model": model, "ok": True, "latency_ms": int((perf_counter() - start) * 1000)})
@@ -407,19 +411,31 @@ def create_app(
 
 
 async def _handle_direct(state: AppState, plan: DirectPlan, req: ChatCompletionRequest):
-    extra = req.passthrough_kwargs()
+    config_options = dict(plan.options)
+    extra = {k: v for k, v in config_options.items() if k not in _MANAGED_OPTION_KEYS}
+    extra.update(req.passthrough_kwargs())
+    temperature = (
+        req.temperature if req.temperature is not None
+        else config_options.get("temperature")
+    )
+    max_tokens = (
+        req.max_tokens if req.max_tokens is not None
+        else config_options.get("max_tokens")
+    )
+    timeout = float(config_options.get("timeout", DEFAULT_DIRECT_TIMEOUT))
     if req.stream:
         async def deltas():
             async for d in state.backend.stream(
-                plan.model, req.messages, max_tokens=req.max_tokens,
-                temperature=req.temperature, timeout=DEFAULT_DIRECT_TIMEOUT, **extra,
+                plan.model, req.messages, max_tokens=max_tokens,
+                temperature=temperature, timeout=timeout, **extra,
             ):
                 yield d
         return StreamingResponse(stream_completion(plan.virtual_model, deltas()), media_type="text/event-stream")
 
     start = perf_counter()
     result, attempts = await _execute_direct(
-        state, plan, req.messages, temperature=req.temperature, max_tokens=req.max_tokens, extra=extra,
+        state, plan, req.messages, temperature=temperature, max_tokens=max_tokens,
+        timeout=timeout, extra=extra,
     )
     trace = _direct_trace(plan, attempts, int((perf_counter() - start) * 1000))
     trace.approx_cost = state.cost(result.model, result.usage)
@@ -447,6 +463,14 @@ async def _handle_fusion(
             # Action turn: emit the selected tool call as one buffered chunk.
             return StreamingResponse(
                 stream_tool_calls(plan.virtual_model, ctx.action.tool_calls),
+                media_type="text/event-stream",
+            )
+        if plan.output == "pick":
+            async def _one() -> AsyncIterator[str]:
+                yield ctx.successes[0].content or ""
+
+            return StreamingResponse(
+                stream_completion(plan.virtual_model, _one()),
                 media_type="text/event-stream",
             )
         return StreamingResponse(

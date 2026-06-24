@@ -176,6 +176,61 @@ async def test_opencode_messages_model_uses_anthropic_compatible_call(monkeypatc
     assert captured["api_base"] == OPENCODE_DEFAULT_MESSAGES_API_BASE
 
 
+async def test_prompt_caching_injects_cache_control_for_messages_model(monkeypatch, tmp_path):
+    _disable_dotenv(monkeypatch)
+    _clear_opencode_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENCODE_API_KEY", "test-key")
+
+    backend = LiteLLMBackend(prompt_caching=True)
+    captured = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+        message = SimpleNamespace(content="ok")
+        choice = SimpleNamespace(message=message, finish_reason="stop")
+        return SimpleNamespace(choices=[choice], usage=None)
+
+    monkeypatch.setattr(backend._litellm, "acompletion", fake_acompletion)
+
+    await backend.complete(
+        "opencode/minimax-m3",
+        [{"role": "system", "content": "big prefix"}, {"role": "user", "content": "hi"}],
+    )
+
+    system_message = captured["messages"][0]
+    assert isinstance(system_message["content"], list)
+    assert system_message["content"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+async def test_backend_forwards_provider_specific_options(monkeypatch, tmp_path):
+    _disable_dotenv(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    backend = LiteLLMBackend()
+    captured = {}
+
+    async def fake_acompletion(**kwargs):
+        captured.update(kwargs)
+        message = SimpleNamespace(content="ok")
+        choice = SimpleNamespace(message=message, finish_reason="stop")
+        return SimpleNamespace(choices=[choice], usage=None)
+
+    monkeypatch.setattr(backend._litellm, "acompletion", fake_acompletion)
+
+    await backend.complete(
+        "openai/gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        reasoning_effort="high",
+        thinking="max",
+        extra_provider_flag=True,
+    )
+
+    assert captured["reasoning_effort"] == "high"
+    assert captured["thinking"] == "max"
+    assert captured["extra_provider_flag"] is True
+
+
 async def test_opencode_complete_errors_without_env(monkeypatch, tmp_path):
     _disable_dotenv(monkeypatch)
     _clear_opencode_env(monkeypatch)

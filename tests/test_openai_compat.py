@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+from mofu.config import MofuConfig
 from mofu.server import create_app
 from mofu.traces import TraceStore
+from tests.conftest import TEST_CONFIG_DICT
 from tests.conftest import FakeBackend
 
 AUTH = {"Authorization": "Bearer mofu-local"}
@@ -50,6 +52,33 @@ def test_direct_chat_completion(test_config):
     assert body["object"] == "chat.completion"
     assert body["model"] == "mofu/fast"
     assert body["choices"][0]["message"]["content"].startswith("DIRECT")
+
+
+def test_direct_chat_completion_uses_configured_options(test_config):
+    cfg_dict = {**TEST_CONFIG_DICT}
+    cfg_dict["models"] = {**cfg_dict["models"]}
+    cfg_dict["models"]["mofu/direct-options"] = {
+        "type": "direct",
+        "model": "test/beta",
+        "options": {
+            "temperature": 0.0,
+            "reasoning_effort": "high",
+            "timeout": 12,
+        },
+    }
+    backend = FakeBackend()
+    client = make_client(MofuConfig.model_validate(cfg_dict), backend=backend)
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/direct-options", "messages": [{"role": "user", "content": "hi"}]},
+    )
+
+    assert resp.status_code == 200
+    kwargs = backend.seen_kwargs[0]
+    assert kwargs["temperature"] == 0.0
+    assert kwargs["reasoning_effort"] == "high"
+    assert kwargs["timeout"] == 12
 
 
 READ_CALL = [{

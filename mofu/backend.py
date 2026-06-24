@@ -104,7 +104,8 @@ def _usage_to_dict(usage: Any) -> dict[str, int]:
 
 
 class LiteLLMBackend(LLMBackend):
-    def __init__(self) -> None:
+    def __init__(self, prompt_caching: bool = False) -> None:
+        self.prompt_caching = prompt_caching
         load_env()
 
         import litellm
@@ -168,10 +169,32 @@ class LiteLLMBackend(LLMBackend):
             kwargs["temperature"] = temperature
         if timeout is not None:
             kwargs["timeout"] = timeout
-        for key in ("tools", "tool_choice", "response_format", "top_p", "stop"):
-            if extra.get(key) is not None:
-                kwargs[key] = extra[key]
+        for key, value in extra.items():
+            if value is not None:
+                kwargs[key] = value
         return kwargs
+
+    def _with_cache_control(self, messages: list[dict]) -> list[dict]:
+        """Mark the last system message as a cache breakpoint."""
+        out = [dict(message) for message in messages]
+        for message in reversed(out):
+            if message.get("role") != "system":
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                message["content"] = [
+                    {
+                        "type": "text",
+                        "text": content,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            elif isinstance(content, list) and content:
+                last = dict(content[-1])
+                last["cache_control"] = {"type": "ephemeral"}
+                message["content"] = [*content[:-1], last]
+            break
+        return out
 
     async def complete(
         self, model: str, messages: list[dict], *,
@@ -179,6 +202,8 @@ class LiteLLMBackend(LLMBackend):
         timeout: float | None = None, **kwargs: Any,
     ) -> CompletionResult:
         call_model, provider_kwargs = self._resolve_model_call(model)
+        if self.prompt_caching and call_model.startswith("anthropic/"):
+            messages = self._with_cache_control(messages)
         call_kwargs = self._call_kwargs(
             max_tokens=max_tokens, temperature=temperature, timeout=timeout, extra=kwargs
         )

@@ -12,6 +12,7 @@ import pytest
 from mofu.fusion import (
     FusionTimeoutError,
     PanelOutput,
+    _quorum_needed,
     canonical_key,
     find_consensus,
     run_fusion,
@@ -295,3 +296,128 @@ def test_fusion_streaming_action_turn_emits_tool_calls(test_config):
     assert "tool_calls" in resp.text
     assert "read_file" in resp.text
     assert "[DONE]" in resp.text
+
+
+def test_pick_mode_streaming_emits_top_member(test_config):
+    cfg = test_config.model_copy(deep=True)
+    cfg.models["mofu/fusion"].output = "pick"
+    backend = FakeBackend()
+    client = TestClient(create_app(cfg, backend=backend, trace_store=False))
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": MESSAGES, "stream": True},
+    )
+    assert resp.status_code == 200
+    assert "PANEL" in resp.text
+    assert "[DONE]" in resp.text
+    assert not any(stage in ("judge", "synth", "stream:synth") for stage, _ in backend.calls)
+
+
+def test_merged_mode_streaming_emits_synthesis(test_config):
+    cfg = test_config.model_copy(deep=True)
+    cfg.models["mofu/fusion"].output = "merged"
+    backend = FakeBackend()
+    client = TestClient(create_app(cfg, backend=backend, trace_store=False))
+    resp = client.post(
+        "/v1/chat/completions",
+        headers=AUTH,
+        json={"model": "mofu/fusion", "messages": MESSAGES, "stream": True},
+    )
+    assert resp.status_code == 200
+    assert "FINAL" in resp.text
+    assert "[DONE]" in resp.text
+    assert not any(stage == "judge" for stage, _ in backend.calls)
+
+
+class _PerModelSlow(FakeBackend):
+    def __init__(self, delays, **kw):
+        super().__init__(**kw)
+        self.delays = delays
+
+    async def complete(self, model, messages, **kwargs):
+        await asyncio.sleep(self.delays.get(model, 0.0))
+        return await super().complete(model, messages, **kwargs)
+
+
+def test_quorum_needed_math():
+    assert _quorum_needed(3, 1.0) == 3
+    assert _quorum_needed(3, 0.66) == 2
+    assert _quorum_needed(2, 0.5) == 2
+    assert _quorum_needed(1, 0.5) == 1
+    assert _quorum_needed(5, 0.6) == 3
+
+
+async def test_run_panel_drops_slowest_straggler():
+    models = ["test/a", "test/b", "test/c"]
+    backend = _PerModelSlow({"test/c": 0.3})
+    outs = await run_panel(
+        backend, models, MESSAGES,
+        max_tokens=64, temperature=0.2, timeout=30, min_panel=0.66,
+    )
+    got = [out.model for out in outs]
+    assert "test/c" not in got
+    assert got == ["test/a", "test/b"]
+
+
+async def test_run_panel_full_when_min_panel_one():
+    backend = _PerModelSlow({"test/c": 0.05})
+    outs = await run_panel(
+        backend, ["test/a", "test/b", "test/c"], MESSAGES,
+        max_tokens=64, temperature=0.2, timeout=30,
+    )
+    assert [out.model for out in outs] == ["test/a", "test/b", "test/c"]
+
+
+async def test_quorum_counts_successes_not_completions():
+    backend = _PerModelSlow({"test/c": 0.2}, fail_models={"test/b"})
+    outs = await run_panel(
+        backend, ["test/a", "test/b", "test/c"], MESSAGES,
+        max_tokens=64, temperature=0.2, timeout=30, min_panel=0.66,
+    )
+    ok = [out.model for out in outs if out.ok]
+    assert set(ok) == {"test/a", "test/c"}
+
+
+async def test_run_fusion_honors_plan_quorum(test_config):
+    backend = _PerModelSlow({"test/delta": 0.3})
+    plan = _fusion_plan(test_config, backend)
+    plan.min_panel = 0.66
+    result = await run_fusion(backend, plan, MESSAGES)
+    panel_models = [p.model for p in result.context.panel_outputs]
+    assert "test/delta" not in panel_models
+    assert result.final_status == "ok"
+
+
+async def test_run_fusion_applies_model_and_stage_options(test_config):
+    backend = FakeBackend()
+    plan = _fusion_plan(test_config, backend)
+    plan.panel_options = [
+        {"temperature": 1.0, "thinking": "high"},
+        {"temperature": 0.0},
+        {"reasoning_effort": "medium"},
+    ]
+    plan.stage_options = {
+        "panel": {"top_p": 0.9},
+        "judge": {"thinking": "max"},
+        "synth": {"reasoning_effort": "high"},
+    }
+    plan.judge_options = {"temperature": 0.0}
+    plan.synthesizer_options = {"temperature": 0.2}
+
+    result = await run_fusion(backend, plan, MESSAGES)
+    assert result.final_status == "ok"
+
+    calls = {
+        (stage, model): kwargs
+        for (stage, model), kwargs in zip(backend.calls, backend.seen_kwargs)
+    }
+    assert calls[("panel", "test/alpha")]["temperature"] == 1.0
+    assert calls[("panel", "test/alpha")]["thinking"] == "high"
+    assert calls[("panel", "test/alpha")]["top_p"] == 0.9
+    assert calls[("panel", "test/gamma")]["temperature"] == 0.0
+    assert calls[("panel", "test/delta")]["reasoning_effort"] == "medium"
+    assert calls[("judge", "test/gamma")]["temperature"] == 0.0
+    assert calls[("judge", "test/gamma")]["thinking"] == "max"
+    assert calls[("synth", "test/alpha")]["temperature"] == 0.2
+    assert calls[("synth", "test/alpha")]["reasoning_effort"] == "high"

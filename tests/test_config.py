@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from mofu.config import (
     FusionModelConfig,
+    ModelCallConfig,
     MofuConfig,
     default_config,
     load_config,
@@ -28,6 +29,25 @@ def test_fusion_coder_shape():
     assert len(fc.panel) >= 2
     assert fc.judge == "judge:best"
     assert fc.synthesizer
+
+
+def test_model_call_options_accept_nested_and_inline_forms():
+    nested = ModelCallConfig.model_validate({
+        "model": "opencode/kimi-k2.7-code",
+        "options": {"temperature": 1.0, "thinking": "high"},
+    })
+    inline = ModelCallConfig.model_validate({
+        "model": "opencode/deepseek-v4-pro",
+        "temperature": 0.0,
+        "reasoning_effort": "high",
+    })
+
+    assert nested.model == "opencode/kimi-k2.7-code"
+    assert nested.options.to_kwargs() == {"temperature": 1.0, "thinking": "high"}
+    assert inline.options.to_kwargs() == {
+        "temperature": 0.0,
+        "reasoning_effort": "high",
+    }
 
 
 def test_write_and_load_roundtrip(tmp_path):
