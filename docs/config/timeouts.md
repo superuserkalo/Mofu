@@ -43,7 +43,6 @@ Use both together when an agent asks to make Mofu fail faster:
 models:
   mofu/fusion-fast-fail:
     type: fusion
-    preset: fast
     panel:
       - channel:frontier_fast
     output: pick

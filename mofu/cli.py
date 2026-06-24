@@ -284,7 +284,7 @@ def models() -> None:
                 + f"\njudge: {plan.judge or '-'}"
                 + f"\nsynth: {plan.synthesizer or '-'}"
             )
-            table.add_row(name, f"fusion ({plan.preset})", detail)
+            table.add_row(name, "fusion", detail)
 
     console.print(table)
 

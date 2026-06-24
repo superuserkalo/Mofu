@@ -100,7 +100,6 @@ class DirectPlan:
 @dataclass
 class FusionPlan:
     virtual_model: str
-    preset: str
     panel: list[str]
     judge: str | None
     synthesizer: str | None
@@ -254,7 +253,7 @@ class Resolver:
             synthesizer_options = dict(panel_options[0])
 
         return FusionPlan(
-            virtual_model=name, preset=spec.preset, panel=panel,
+            virtual_model=name, panel=panel,
             judge=judge, synthesizer=synthesizer,
             max_panel_tokens=spec.max_panel_tokens, max_final_tokens=spec.max_final_tokens,
             timeout_seconds=spec.timeout_seconds,

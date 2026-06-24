@@ -66,7 +66,6 @@ models:
   # Optional latency lever: min_panel (1.0=all) + straggler_grace_seconds (see docs/config/quorum.md)
   mofu/fusion-coder:
     type: fusion
-    preset: quality
     panel:
       - channel:frontier_coder
       - channel:chinese_coder
@@ -79,7 +78,6 @@ models:
 
   mofu/fusion-architect:
     type: fusion
-    preset: quality
     panel:
       - channel:frontier_coder
       - channel:chinese_coder
@@ -93,7 +91,6 @@ models:
 
   mofu/fusion-budget:
     type: fusion
-    preset: budget
     panel:
       - channel:chinese_coder
       - channel:frontier_fast

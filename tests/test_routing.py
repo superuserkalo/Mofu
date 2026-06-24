@@ -29,9 +29,9 @@ def test_fusion_plan_one_model_per_entry(test_config):
     assert plan.synthesizer == "test/alpha"
 
 
-def test_preset_does_not_trim_panel(test_config):
+def test_panel_keeps_all_resolved_entries(test_config):
     resolver = Resolver(test_config, FakeBackend())
-    plan = resolver.resolve("mofu/fusion-budget")
+    plan = resolver.resolve("mofu/fusion-trio")
     assert isinstance(plan, FusionPlan)
     assert plan.panel == ["test/alpha", "test/beta", "test/gamma"]
 
@@ -72,7 +72,7 @@ def test_fusion_plan_carries_output_mode():
     cfg_dict = {**TEST_CONFIG_DICT}
     cfg_dict["models"] = {**cfg_dict["models"]}
     cfg_dict["models"]["mofu/merged"] = {
-        "type": "fusion", "preset": "quality", "output": "merged",
+        "type": "fusion", "output": "merged",
         "panel": ["channel:alpha", "test/delta"], "judge": "judge:best",
         "synthesizer": "channel:alpha",
     }
@@ -91,7 +91,7 @@ def test_fusion_plan_carries_quorum_fields():
     cfg_dict = {**TEST_CONFIG_DICT}
     cfg_dict["models"] = {**cfg_dict["models"]}
     cfg_dict["models"]["mofu/quorum"] = {
-        "type": "fusion", "preset": "quality",
+        "type": "fusion",
         "panel": ["channel:alpha", "test/delta"], "judge": "judge:best",
         "synthesizer": "channel:alpha", "min_panel": 0.5,
         "straggler_grace_seconds": 3.0,
@@ -114,7 +114,6 @@ def test_fusion_plan_carries_model_and_stage_options():
     cfg_dict["models"] = {**cfg_dict["models"]}
     cfg_dict["models"]["mofu/options"] = {
         "type": "fusion",
-        "preset": "quality",
         "panel": [
             {
                 "model": "test/alpha",

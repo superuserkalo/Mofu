@@ -118,7 +118,6 @@ TEST_CONFIG_DICT = {
         "mofu/fast": {"type": "direct", "model": "channel:beta"},
         "mofu/fusion": {
             "type": "fusion",
-            "preset": "quality",
             "panel": ["channel:alpha", "channel:gamma", "test/delta"],
             "judge": "judge:best",
             "synthesizer": "channel:alpha",
@@ -126,9 +125,8 @@ TEST_CONFIG_DICT = {
             "max_final_tokens": 2048,
             "timeout_seconds": 30,
         },
-        "mofu/fusion-budget": {
+        "mofu/fusion-trio": {
             "type": "fusion",
-            "preset": "budget",
             "panel": ["channel:alpha", "channel:beta", "channel:gamma"],
             "judge": "judge:cheap",
             "synthesizer": "channel:beta",

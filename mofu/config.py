@@ -116,7 +116,6 @@ class DirectModelConfig(BaseModel):
 
 class FusionModelConfig(BaseModel):
     type: Literal["fusion"] = "fusion"
-    preset: str = "quality"
     panel: list[ModelRefConfig] = Field(default_factory=list)
     judge: ModelRefConfig = "judge:best"
     synthesizer: ModelRefConfig = ""
@@ -253,7 +252,6 @@ models:
   # Optional latency lever: min_panel (1.0=all) + straggler_grace_seconds (see docs/config/quorum.md)
   mofu/fusion-coder:
     type: fusion
-    preset: quality
     panel:
       - channel:frontier_coder
       - channel:chinese_coder
@@ -267,7 +265,6 @@ models:
   # Heavier panel for architecture / multi-file reasoning.
   mofu/fusion-architect:
     type: fusion
-    preset: quality
     panel:
       - channel:frontier_coder
       - channel:chinese_coder
@@ -282,7 +279,6 @@ models:
   # CHEAPEST working fusion — start here for your first live test.
   mofu/fusion-budget:
     type: fusion
-    preset: budget
     panel:
       - channel:chinese_coder
       - channel:frontier_fast
