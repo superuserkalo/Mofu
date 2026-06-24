@@ -61,6 +61,9 @@ models:
     type: direct
     model: channel:frontier_fast
 
+  # Optional: output: synthesize (default) | merged | pick  (see docs/config/output-modes.md)
+  # Optional: per-model/stage options for temperature/thinking (see docs/config/options.md)
+  # Optional latency lever: min_panel (1.0=all) + straggler_grace_seconds (see docs/config/quorum.md)
   mofu/fusion-coder:
     type: fusion
     preset: quality

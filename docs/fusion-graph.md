@@ -213,23 +213,37 @@ the same way. It can offer friendly aliases like `low`, `medium`, `high`,
 `xhigh`, `max`, or `ultra`, but the config must preserve provider-specific
 passthrough options for models that expose their own controls.
 
+**Implemented compatibility slice:** current `type: fusion` already supports the
+same model-call primitive that `fusion_graph` should reuse. Any model reference
+can still be a string, or it can be an object with `model` and `options`.
+
+```yaml
+panel:
+  - model: opencode/kimi-k2.7-code
+    options:
+      temperature: 1.0
+  - model: opencode/deepseek-v4-pro
+    options:
+      temperature: 0.0
+      thinking: high
+  - opencode/glm-5.2
+```
+
+Current `fusion` also supports model defaults and stage defaults:
+
 ```yaml
 options:
   opencode/kimi-k2.7-code:
     temperature: 1.0
-  opencode/deepseek-v4-pro:
-    temperature: 0.0
-    thinking: high
-  opencode/glm-5.2:
-    temperature: 0.2
-
 stages:
-  judges:
-    opencode/deepseek-v4-pro:
-      thinking: max
-  synthesizers:
-    opencode/glm-5.2:
-      thinking: high
+  panel:
+    top_p: 0.95
+  judge:
+    temperature: 0.0
+    thinking: max
+  synth:
+    temperature: 0.2
+    thinking: high
 ```
 
 Options should be overridable per stage and per model.
@@ -624,7 +638,8 @@ Metrics:
 
 1. Remove artificial panel caps.
 2. Add per-model and per-stage options, starting with temperature and
-   reasoning/thinking effort.
+   reasoning/thinking effort. **DONE for current `fusion`; reuse this
+   model-call primitive in `fusion_graph`.**
 3. Add resolver/model metadata caching that never stores prompts or outputs.
 4. Add provider prompt-cache passthrough controls.
 5. Add opt-in response and stage-output caching for eval/replay.

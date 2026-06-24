@@ -1,6 +1,6 @@
 # Batteries-included fusion — design
 
-**Status:** drafted 2026-06-23, awaiting review
+**Status:** updated 2026-06-24; phases 1-4 shipped, model-call options shipped
 **Depends on / supersedes parts of:** `docs/fusion-graph.md` (north star),
 `2026-06-18-fusion-over-tools-design.md` (shipped)
 
@@ -32,9 +32,12 @@ Key empirical anchors (see `docs/eval.md` for sources):
    changing the current default.
 2. Add **quorum / early-termination** (`min_panel`) as a latency lever, off by
    default.
-3. Keep everything **off-by-default**: the simplest correct behavior ships;
+3. Add **model-call options** for current `fusion` so different panel members,
+   judges, and synthesizers can carry different provider settings without waiting
+   for full `fusion_graph`.
+4. Keep everything **off-by-default**: the simplest correct behavior ships;
    advanced primitives are opt-in and documented.
-4. Establish the `docs/` convention so an agent can self-configure Mofu.
+5. Establish the `docs/` convention so an agent can self-configure Mofu.
 
 ## Non-goals (named as future primitives, not built here)
 
@@ -65,13 +68,52 @@ Per fusion model:
 mofu/example:
   type: fusion
   output: synthesize        # synthesize (default) | merged | pick
-  panel: [...]
-  judge: ...                # ignored when output: merged
-  synthesizer: ...          # ignored when output: pick
+  panel:
+    - model: opencode/kimi-k2.7-code
+      options:
+        temperature: 1.0    # Kimi requires a different sampling setting
+    - model: opencode/deepseek-v4-pro
+      options:
+        temperature: 0.0
+        reasoning_effort: high
+    - opencode/glm-5.2      # string shorthand still works
+  judge:
+    model: opencode/deepseek-v4-pro
+    options:
+      temperature: 0.0      # ignored when output: merged/pick
+  synthesizer:
+    model: opencode/glm-5.2
+    options:
+      temperature: 0.2      # ignored when output: pick
+      thinking: high
+  options:                  # optional per-source/per-concrete-model defaults
+    opencode/kimi-k2.7-code:
+      temperature: 1.0
+  stages:                   # optional per-stage defaults
+    panel:
+      top_p: 0.95
+    judge:
+      temperature: 0.0
+    synth:
+      reasoning_effort: high
   min_panel: 1.0            # quorum: fraction of panel to wait for (default 1.0 = all)
   straggler_grace_seconds: 0
   request_timeout_seconds:  # global cap (DONE — shipped); null = off
 ```
+
+The model-call object is deliberately shared with future `fusion_graph`:
+
+```yaml
+model: opencode/kimi-k2.7-code
+options:
+  temperature: 1.0
+  thinking: high
+```
+
+Fields such as `temperature`, `top_p`, `stop`, `response_format`,
+`reasoning_effort`, `thinking`, `max_tokens`, and `timeout` are known. Unknown
+option keys are preserved and passed through to LiteLLM for provider-specific
+features.
 
 ## Providers & composition
 
@@ -129,17 +171,22 @@ need `cache_control` markers (LiteLLM can auto-inject via
 `cache_control_injection_points`). The win is multi-turn agent loops: the stable
 conversation prefix is cached per model.
 
-**Open question:** Mofu's OpenCode models go through a proxy
-(`opencode.ai/zen/go`) on a custom base — unknown whether it honors caching.
-**Action:** probe first (inspect the `usage` object for `cached_tokens` /
-`cache_creation_input_tokens`); only then add an opt-in cache-control injection.
-Do not blindly inject markers. Off by default regardless.
+**Probe outcome (2026-06-24):**
+
+- `opencode/deepseek-v4-flash` confirmed OpenAI-routed cache reads through
+  OpenCode (`cached_tokens=3200` on the repeated call).
+- `opencode/qwen3.7-plus` confirmed Anthropic-style `cache_control` creation
+  through OpenCode, but cache-read confirmation was inconclusive because repeated
+  calls timed out.
+
+Mofu therefore keeps config-level prompt caching disabled for now. Backend
+opt-in exists as `LiteLLMBackend(prompt_caching=True)` for explicit experiments.
 
 ## docs/ for agent self-configuration
 
-A `docs/config/` page per primitive (output modes, channels, judges, quorum,
-timeouts, caching), each: what it does, the exact YAML, the trade-off. Goal: a
-connected agent asked "make Mofu faster" can read these and edit
+A `docs/config/` page per primitive (output modes, options, channels, judges,
+quorum, timeouts, caching), each: what it does, the exact YAML, the trade-off.
+Goal: a connected agent asked "make Mofu faster" can read these and edit
 `~/.mofu/config.yaml` correctly.
 
 ## Eval harness
@@ -162,12 +209,15 @@ already gives latency/cost. This is its own spec → plan.
 ## Phased decomposition (too big for one plan)
 
 1. **Output-stage primitive** — `output: synthesize|merged|pick`; make judge
-   optional/mergeable. (Default unchanged; pure addition.)
-2. **Quorum** — `min_panel` + grace + floor, with the hard rules above.
-3. **docs/config/** — the self-configuration pages for the above.
-4. **Caching probe** — verify OpenCode behavior, then opt-in injection.
-5. **Eval harness** — separate spec.
-6. **Future primitives** — cascades, meta-judges, recursive, Sakana-search
+   optional/mergeable. **DONE.**
+2. **Quorum** — `min_panel` + grace + floor, with the hard rules above. **DONE.**
+3. **docs/config/** — the self-configuration pages for the above. **DONE.**
+4. **Caching probe** — verify OpenCode behavior, then opt-in injection. **DONE
+   as backend opt-in; no config flag yet.**
+5. **Model-call options** — per-model/per-stage `options` for current `fusion`,
+   reusable by future `fusion_graph`. **DONE.**
+6. **Eval harness** — separate spec.
+7. **Future primitives** — cascades, meta-judges, recursive, Sakana-search
    (separate specs, later).
 
 Each phase is independently shippable and test-first.

@@ -6,6 +6,13 @@
 (if so) add an opt-in `prompt_caching` that injects `cache_control` markers — to cut
 cost/latency on multi-turn agent loops.
 
+**Outcome (2026-06-24):** OpenAI-routed OpenCode prompt-cache reads were confirmed
+on `opencode/deepseek-v4-flash`. Anthropic-routed OpenCode accepted
+`cache_control` and reported cache creation on `opencode/qwen3.7-plus`, but
+cache-read behavior was inconclusive because repeated Qwen calls timed out. Mofu
+therefore keeps config-level prompt caching disabled; backend opt-in injection is
+implemented for explicit experiments.
+
 **Architecture:** Research-first. Task 1 probes real endpoints and records the
 finding. Task 2 adds an opt-in flag + a pure message-transformation that injects
 `cache_control` on the system block for Anthropic-routed (`/messages`) OpenCode
@@ -79,7 +86,7 @@ if __name__ == "__main__":
 Run:
 ```bash
 uv run python scripts/probe_caching.py opencode/deepseek-v4-flash
-uv run python scripts/probe_caching.py opencode/qwen3.7-plus
+uv run python scripts/probe_caching.py --prompt-caching --timeout 120 opencode/qwen3.7-plus
 ```
 Observe whether call 2's usage shows cached prompt tokens
 (`cached_tokens` / `prompt_tokens_details.cached_tokens` /
